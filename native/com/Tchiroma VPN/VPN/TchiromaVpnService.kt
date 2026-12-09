@@ -85,6 +85,8 @@ class TchiromaVpnService : VpnService() {
             m = "Identifiants SSH refusés (utilisateur / mot de passe)."
         else if (m.contains("timeout", true) || m.contains("timed out", true))
             m = "Délai dépassé : le serveur ne répond pas ($m)."
+        else if (m.contains("Connection reset", true) || m.contains("Broken pipe", true))
+            m = "Connexion coupée par le réseau ou le serveur. Réessayez (vérifiez le payload / l'hôte)."
         else if (m.contains("Connection refused", true))
             m = "Connexion refusée par le serveur."
         else if (m.contains("Unable to resolve", true) || m.contains("UnknownHost", true))
@@ -125,7 +127,8 @@ class TchiromaVpnService : VpnService() {
             "  log-level: warn\n"
         )
         CrashReporter.step("démarrage tun2socks (hev)")
-        TProxyService.TProxyStartService(conf.absolutePath, pfd.fd)
+        if (!TProxyService.TProxyStartService(conf.absolutePath, pfd.fd))
+            throw IllegalStateException("Le module tun2socks n'a pas pu démarrer.")
         hevStarted = true
     }
 
