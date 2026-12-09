@@ -1,10 +1,126 @@
+import 'dart:convert';
+
+// Pays africains : nom (sans accents ni espaces) -> code ISO à 2 lettres.
+const Map<String, String> _africanCountryCodes = {
+  'algerie': 'DZ',
+  'algeria': 'DZ',
+  'angola': 'AO',
+  'benin': 'BJ',
+  'botswana': 'BW',
+  'burkinafaso': 'BF',
+  'burundi': 'BI',
+  'capvert': 'CV',
+  'caboverde': 'CV',
+  'capeverde': 'CV',
+  'cameroun': 'CM',
+  'cameroon': 'CM',
+  'centrafrique': 'CF',
+  'republiquecentrafricaine': 'CF',
+  'centralafricanrepublic': 'CF',
+  'tchad': 'TD',
+  'chad': 'TD',
+  'comores': 'KM',
+  'comoros': 'KM',
+  'congo': 'CG',
+  'congobrazzaville': 'CG',
+  'republiqueducongo': 'CG',
+  'republicofthecongo': 'CG',
+  'rdcongo': 'CD',
+  'rdc': 'CD',
+  'congokinshasa': 'CD',
+  'drcongo': 'CD',
+  'democraticrepublicofthecongo': 'CD',
+  'republiquedemocratiqueducongo': 'CD',
+  'cotedivoire': 'CI',
+  'ivorycoast': 'CI',
+  'djibouti': 'DJ',
+  'egypte': 'EG',
+  'egypt': 'EG',
+  'guineeequatoriale': 'GQ',
+  'equatorialguinea': 'GQ',
+  'erythree': 'ER',
+  'eritrea': 'ER',
+  'eswatini': 'SZ',
+  'swaziland': 'SZ',
+  'ethiopie': 'ET',
+  'ethiopia': 'ET',
+  'gabon': 'GA',
+  'gambie': 'GM',
+  'gambia': 'GM',
+  'ghana': 'GH',
+  'guinee': 'GN',
+  'guinea': 'GN',
+  'guineebissau': 'GW',
+  'guineabissau': 'GW',
+  'kenya': 'KE',
+  'lesotho': 'LS',
+  'liberia': 'LR',
+  'libye': 'LY',
+  'libya': 'LY',
+  'madagascar': 'MG',
+  'malawi': 'MW',
+  'mali': 'ML',
+  'mauritanie': 'MR',
+  'mauritania': 'MR',
+  'maurice': 'MU',
+  'mauritius': 'MU',
+  'maroc': 'MA',
+  'morocco': 'MA',
+  'mozambique': 'MZ',
+  'namibie': 'NA',
+  'namibia': 'NA',
+  'niger': 'NE',
+  'nigeria': 'NG',
+  'rwanda': 'RW',
+  'saotomeetprincipe': 'ST',
+  'saotomeandprincipe': 'ST',
+  'senegal': 'SN',
+  'seychelles': 'SC',
+  'sierraleone': 'SL',
+  'somalie': 'SO',
+  'somalia': 'SO',
+  'afriquedusud': 'ZA',
+  'southafrica': 'ZA',
+  'soudandusud': 'SS',
+  'southsudan': 'SS',
+  'soudan': 'SD',
+  'sudan': 'SD',
+  'tanzanie': 'TZ',
+  'tanzania': 'TZ',
+  'togo': 'TG',
+  'tunisie': 'TN',
+  'tunisia': 'TN',
+  'ouganda': 'UG',
+  'uganda': 'UG',
+  'zambie': 'ZM',
+  'zambia': 'ZM',
+  'zimbabwe': 'ZW',
+};
+
+String _normalizeCountryName(String input) {
+  const from = 'àáâãäçèéêëìíîïñòóôõöùúûü';
+  const to = 'aaaaaceeeeiiiinooooouuuu';
+  final buf = StringBuffer();
+  for (final ch in input.toLowerCase().split('')) {
+    final i = from.indexOf(ch);
+    buf.write(i >= 0 ? to[i] : ch);
+  }
+  return buf.toString().replaceAll(RegExp(r'[^a-z]'), '');
+}
+
+String _codeToFlagEmoji(String code) {
+  return String.fromCharCodes(
+    code.toUpperCase().codeUnits.map((c) => 0x1F1E6 + c - 0x41),
+  );
+}
+
 class ServerConfigQuota {
   final String serverId;
   final int jours;
   final double quotaGo;
   final DateTime? expiresAt;
 
-  ServerConfigQuota({
+  const ServerConfigQuota({
     required this.serverId,
     required this.jours,
     required this.quotaGo,
@@ -14,8 +130,8 @@ class ServerConfigQuota {
   factory ServerConfigQuota.fromJson(Map<String, dynamic> json) {
     return ServerConfigQuota(
       serverId: (json['server_id'] ?? '').toString(),
-      jours: json['jours'] ?? 30,
-      quotaGo: (json['quota_go'] ?? 0).toDouble(),
+      jours: int.tryParse((json['jours'] ?? '30').toString()) ?? 30,
+      quotaGo: double.tryParse((json['quota_go'] ?? '0').toString()) ?? 0.0,
       expiresAt: json['expires_at'] != null
           ? DateTime.tryParse(json['expires_at'].toString())
           : null,
@@ -28,6 +144,8 @@ class ServerConfigQuota {
         'quota_go': quotaGo,
         'expires_at': expiresAt?.toIso8601String(),
       };
+
+  bool get isExpired => expiresAt != null && DateTime.now().isAfter(expiresAt!);
 }
 
 class ActivationCode {
@@ -37,52 +155,42 @@ class ActivationCode {
   final List<ServerConfigQuota> configs;
   final bool actif;
   final bool isUsed;
-  final bool isPaused;
   final String? deviceActivatedId;
   final DateTime? expiresAt;
 
-  ActivationCode({
+  const ActivationCode({
     required this.id,
     required this.code,
     required this.nom,
     required this.configs,
     required this.actif,
     required this.isUsed,
-    this.isPaused = false,
     this.deviceActivatedId,
     this.expiresAt,
   });
 
-  bool get isExpired =>
-      expiresAt != null && expiresAt!.isBefore(DateTime.now());
-
-  ServerConfigQuota? quotaForServer(String serverId) {
-    try {
-      return configs.firstWhere((c) => c.serverId == serverId);
-    } catch (_) {
-      return null;
-    }
-  }
-
   factory ActivationCode.fromJson(Map<String, dynamic> json) {
     final rawConfigs = json['configs'];
-    List<ServerConfigQuota> parsedConfigs = [];
-
+    final parsedConfigs = <ServerConfigQuota>[];
     if (rawConfigs is List) {
-      parsedConfigs = rawConfigs
-          .map((e) =>
-              ServerConfigQuota.fromJson(Map<String, dynamic>.from(e as Map)))
-          .toList();
+      for (final item in rawConfigs) {
+        if (item is Map<String, dynamic>) {
+          parsedConfigs.add(ServerConfigQuota.fromJson(item));
+        } else if (item is Map) {
+          parsedConfigs.add(
+            ServerConfigQuota.fromJson(Map<String, dynamic>.from(item)),
+          );
+        }
+      }
     }
 
     return ActivationCode(
       id: (json['id'] ?? '').toString(),
-      code: json['code'] ?? '',
-      nom: json['nom'] ?? 'Anonyme',
+      code: (json['code'] ?? '').toString(),
+      nom: (json['nom'] ?? 'Accès Tchiroma').toString(),
       configs: parsedConfigs,
-      actif: json['actif'] ?? true,
-      isUsed: json['is_used'] ?? false,
-      isPaused: json['is_paused'] ?? false,
+      actif: json['actif'] == true,
+      isUsed: json['is_used'] == true,
       deviceActivatedId: json['device_activated_id']?.toString(),
       expiresAt: json['expires_at'] != null
           ? DateTime.tryParse(json['expires_at'].toString())
@@ -97,80 +205,38 @@ class ActivationCode {
         'configs': configs.map((c) => c.toJson()).toList(),
         'actif': actif,
         'is_used': isUsed,
-        'is_paused': isPaused,
         'device_activated_id': deviceActivatedId,
         'expires_at': expiresAt?.toIso8601String(),
       };
-}
 
-class DeviceRecord {
-  final String? id;
-  final String deviceId;
-  final String nom;
-  final String codeId;
-  final DateTime? lastSeen;
-  final double dataUsedGb;
-  final bool bloque;
-  final String? serverId;
-
-  DeviceRecord({
-    this.id,
-    required this.deviceId,
-    required this.nom,
-    required this.codeId,
-    this.lastSeen,
-    required this.dataUsedGb,
-    required this.bloque,
-    this.serverId,
-  });
-
-  factory DeviceRecord.fromJson(Map<String, dynamic> json) {
-    return DeviceRecord(
-      id: json['id']?.toString(),
-      deviceId: json['device_id'] ?? '',
-      nom: json['nom'] ?? 'Appareil',
-      codeId: (json['code_id'] ?? json['codes_id'] ?? '').toString(),
-      lastSeen: json['last_seen'] != null
-          ? DateTime.tryParse(json['last_seen'].toString())
-          : null,
-      dataUsedGb: (json['data_used_gb'] ?? 0).toDouble(),
-      bloque: json['bloque'] ?? false,
-      serverId: json['server_id']?.toString(),
-    );
+  ServerConfigQuota? quotaForServer(String serverId) {
+    for (final cfg in configs) {
+      if (cfg.serverId == serverId) {
+        return cfg;
+      }
+    }
+    return configs.isNotEmpty ? configs.first : null;
   }
 
-  DeviceRecord copyWith({
-    String? id,
-    String? deviceId,
-    String? nom,
-    String? codeId,
-    DateTime? lastSeen,
-    double? dataUsedGb,
-    bool? bloque,
-    String? serverId,
-  }) {
-    return DeviceRecord(
-      id: id ?? this.id,
-      deviceId: deviceId ?? this.deviceId,
-      nom: nom ?? this.nom,
-      codeId: codeId ?? this.codeId,
-      lastSeen: lastSeen ?? this.lastSeen,
-      dataUsedGb: dataUsedGb ?? this.dataUsedGb,
-      bloque: bloque ?? this.bloque,
-      serverId: serverId ?? this.serverId,
-    );
+  /// Date d'expiration globale : celle du code, sinon la plus lointaine des
+  /// expirations par serveur (le panel enregistre la durée par serveur).
+  DateTime? get effectiveExpiry {
+    if (expiresAt != null) return expiresAt;
+    if (configs.isEmpty) return null;
+    DateTime? latest;
+    for (final cfg in configs) {
+      final e = cfg.expiresAt;
+      if (e == null) return null; // un serveur sans limite => pas d'expiration globale
+      if (latest == null || e.isAfter(latest)) latest = e;
+    }
+    return latest;
   }
 
-  Map<String, dynamic> toJson() => {
-        'id': id,
-        'device_id': deviceId,
-        'nom': nom,
-        'code_id': codeId,
-        'last_seen': lastSeen?.toIso8601String(),
-        'data_used_gb': dataUsedGb,
-        'bloque': bloque,
-        'server_id': serverId,
-      };
+  bool get isExpired {
+    final e = effectiveExpiry;
+    if (e == null) return false;
+    return DateTime.now().isAfter(e);
+  }
 }
 
 class VpnServer {
@@ -179,44 +245,33 @@ class VpnServer {
   final String type;
   final Map<String, dynamic> data;
 
-  VpnServer({
+  const VpnServer({
     required this.id,
     required this.nom,
     required this.type,
     required this.data,
   });
 
-  String get flag => (data['Flag'] ?? '').toString();
-  String get serverIp => (data['ServerIP'] ?? '').toString();
-  String get serverPort => (data['ServerPort'] ?? '').toString();
-  String get sslPort => (data['SSLPort'] ?? '').toString();
-  String get sni => (data['SNI'] ?? '').toString();
-  String get serverUser => (data['ServerUser'] ?? '').toString();
-  String get serverPass => (data['ServerPass'] ?? '').toString();
-  String get payload => (data['Payload'] ?? '').toString();
-  String get wsHost => (data['wsHost'] ?? '').toString();
-  String get wsPath => (data['wsPath'] ?? '').toString();
-  String get slowDns => (data['SlowDns'] ?? '').toString();
-  String get v2rayJson => (data['v2rayJson'] ?? '').toString();
-  String get proxyIp => (data['ProxyIP'] ?? '').toString();
-  String get proxyPort => (data['ProxyPort'] ?? '').toString();
-
-  String get endpointSummary {
-    if (serverIp.isEmpty) return type.toUpperCase();
-    return '$serverIp:$serverPort';
-  }
-
   factory VpnServer.fromJson(Map<String, dynamic> json) {
-    final rawData = json['data'];
     Map<String, dynamic> parsedData = {};
-    if (rawData is Map) {
+    final rawData = json['data'];
+    if (rawData is Map<String, dynamic>) {
+      parsedData = rawData;
+    } else if (rawData is Map) {
       parsedData = Map<String, dynamic>.from(rawData);
+    } else if (rawData is String && rawData.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawData);
+        if (decoded is Map) {
+          parsedData = Map<String, dynamic>.from(decoded);
+        }
+      } catch (_) {}
     }
 
     return VpnServer(
       id: (json['id'] ?? '').toString(),
-      nom: json['nom'] ?? 'Serveur',
-      type: json['type'] ?? 'SSH',
+      nom: (json['nom'] ?? parsedData['MyServer'] ?? 'Serveur VPN').toString(),
+      type: (json['type'] ?? 'SSH').toString(),
       data: parsedData,
     );
   }
@@ -227,6 +282,239 @@ class VpnServer {
         'type': type,
         'data': data,
       };
+
+  String _str(String key, [String fallback = '']) {
+    final v = data[key];
+    if (v == null) return fallback;
+    final t = v.toString().trim();
+    return t.isEmpty ? fallback : t;
+  }
+
+  /// Protocole normalisé. Le panel enregistre D, H, S, P, L, U, V, Y, WS, RT.
+  String get protocol {
+    final t = type.trim().toUpperCase();
+    switch (t) {
+      case 'D':
+        return 'ssh';
+      case 'H':
+        return 'ssh_proxy';
+      case 'S':
+        return 'ssh_ssl';
+      case 'P':
+        return 'ssh_ssl_payload';
+      case 'L':
+        return 'slowdns';
+      case 'U':
+        return 'udp';
+      case 'V':
+        return 'v2ray';
+      case 'Y':
+        return 'hysteria';
+      case 'WS':
+        return 'websocket';
+      case 'RT':
+        return 'request';
+    }
+    if (t.contains('V2RAY') ||
+        t.contains('XRAY') ||
+        t.contains('VLESS') ||
+        t.contains('VMESS')) {
+      return 'v2ray';
+    }
+    if (t.contains('SLOWDNS')) return 'slowdns';
+    if (t.contains('HYSTERIA')) return 'hysteria';
+    if (t.contains('UDP')) return 'udp';
+    if (t.contains('WEBSOCKET') || t.contains('WS')) return 'websocket';
+    if (t.contains('SSL')) return 'ssh_ssl';
+    return 'ssh';
+  }
+
+  String get typeLabel {
+    switch (protocol) {
+      case 'ssh':
+        return 'SSH';
+      case 'ssh_proxy':
+        return 'SSH + Proxy';
+      case 'ssh_ssl':
+        return 'SSH + SSL';
+      case 'ssh_ssl_payload':
+        return 'SSH + SSL + Payload';
+      case 'slowdns':
+        return 'SlowDNS';
+      case 'udp':
+        return 'UDP';
+      case 'v2ray':
+        return 'V2Ray';
+      case 'hysteria':
+        return 'Hysteria';
+      case 'websocket':
+        return 'WebSocket';
+      case 'request':
+        return 'HTTP Request';
+    }
+    return type.toUpperCase();
+  }
+
+  String get flag {
+    final f = (data['Flag'] ??
+            data['flag'] ??
+            data['Country'] ??
+            data['country'] ??
+            data['Pays'] ??
+            data['pays'] ??
+            '')
+        .toString()
+        .trim();
+    if (f.isEmpty) return '🌐';
+    // Code pays à 2 lettres (ex. "Cm", "FR", "SN") -> emoji drapeau
+    if (RegExp(r'^[A-Za-z]{2}$').hasMatch(f)) {
+      return _codeToFlagEmoji(f);
+    }
+    // Nom de pays africain (ex. "Cameroun", "Côte d'Ivoire")
+    final code = _africanCountryCodes[_normalizeCountryName(f)];
+    if (code != null) return _codeToFlagEmoji(code);
+    return f;
+  }
+
+  String get serverIp => _str('ServerIP', _str('host', '0.0.0.0'));
+  String get serverPort => _str('ServerPort', _str('port', '443'));
+  String get sslPort => _str('SSLPort', '443');
+  String get sni => _str('SNI', _str('sni'));
+  String get serverUser => _str('ServerUser');
+  String get serverPass => _str('ServerPass');
+  String get payload => _str('Payload');
+  String get proxyIp => _str('ProxyIP');
+  String get proxyPort => _str('ProxyPort');
+  String get slowDns => _str('SlowDns');
+  String get slowChave => _str('SlowChave');
+  String get nameServer => _str('NameServer', slowDns);
+  String get v2rayJson => _str('v2rayJson');
+  String get wsHost => _str('wsHost');
+  String get wsPort => _str('wsPort', '80');
+  String get wsPath => _str('wsPath', '/');
+  String get wsBackend => _str('wsBackend');
+  String get wsExtraHeaders => _str('wsExtraHeaders');
+  String get wsPayload => _str('wsPayload');
+  String get rtHost => _str('rtHost');
+  String get rtPort => _str('rtPort', '80');
+  String get rtPayload => _str('rtPayload');
+  String get udpServer => _str('udpserver');
+  String get udpAuth => _str('udpauth');
+  String get udpObfs => _str('udpobfs');
+  String get udpBuffer => _str('udpbuffer');
+  String get udpDown => _str('udpdown');
+  String get udpUp => _str('udpup');
+  String get hysteriaServer => _str('hysteriaServer');
+  String get hysteriaAuth => _str('hysteriaAuth');
+  String get hysteriaSni => _str('hysteriaSNI', sni);
+  String get hysteriaReceiveWindow => _str('hysteriaReceiveWindow');
+
+  String _v2rayEndpoint() {
+    if (v2rayJson.isEmpty) return '$serverIp:$serverPort';
+    try {
+      final decoded = jsonDecode(v2rayJson);
+      final outbounds = decoded['outbounds'] as List;
+      for (final ob in outbounds) {
+        final vnext = ob['settings']?['vnext'];
+        if (vnext is List && vnext.isNotEmpty) {
+          return '${vnext.first['address']}:${vnext.first['port']}';
+        }
+        final servers = ob['settings']?['servers'];
+        if (servers is List && servers.isNotEmpty) {
+          return '${servers.first['address']}:${servers.first['port']}';
+        }
+      }
+    } catch (_) {}
+    return 'Config JSON';
+  }
+
+  String get endpointSummary {
+    switch (protocol) {
+      case 'websocket':
+        return '${wsHost.isNotEmpty ? wsHost : serverIp}:$wsPort';
+      case 'request':
+        return '${rtHost.isNotEmpty ? rtHost : serverIp}:$rtPort';
+      case 'ssh_ssl':
+      case 'ssh_ssl_payload':
+        return '$serverIp:$sslPort';
+      case 'hysteria':
+        return hysteriaServer.isNotEmpty
+            ? hysteriaServer
+            : '$serverIp:$serverPort';
+      case 'udp':
+        return udpServer.isNotEmpty ? udpServer : '$serverIp:$serverPort';
+      case 'v2ray':
+        return _v2rayEndpoint();
+    }
+    return '$serverIp:$serverPort';
+  }
+}
+
+class DeviceRecord {
+  final String? id;
+  final String deviceId;
+  final String nom;
+  final String codesId;
+  final String? serverId;
+  final DateTime? lastSeen;
+  final double dataUsedGb;
+  final bool bloque;
+
+  const DeviceRecord({
+    this.id,
+    required this.deviceId,
+    required this.nom,
+    required this.codesId,
+    this.serverId,
+    this.lastSeen,
+    required this.dataUsedGb,
+    required this.bloque,
+  });
+
+  factory DeviceRecord.fromJson(Map<String, dynamic> json) {
+    return DeviceRecord(
+      id: json['id']?.toString(),
+      deviceId: (json['device_id'] ?? '').toString(),
+      nom: (json['nom'] ?? 'Appareil Mobile').toString(),
+      codesId: (json['code_id'] ?? json['codes_id'] ?? '').toString(),
+      serverId: json['server_id']?.toString(),
+      lastSeen: json['last_seen'] != null
+          ? DateTime.tryParse(json['last_seen'].toString())
+          : null,
+      dataUsedGb:
+          double.tryParse((json['data_used_gb'] ?? '0').toString()) ?? 0.0,
+      bloque: json['bloque'] == true,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        if (id != null) 'id': id,
+        'device_id': deviceId,
+        'nom': nom,
+        'code_id': codesId,
+        'server_id': serverId,
+        'last_seen': lastSeen?.toIso8601String(),
+        'data_used_gb': dataUsedGb,
+        'bloque': bloque,
+      };
+
+  DeviceRecord copyWith({
+    String? serverId,
+    DateTime? lastSeen,
+    double? dataUsedGb,
+    bool? bloque,
+  }) {
+    return DeviceRecord(
+      id: id,
+      deviceId: deviceId,
+      nom: nom,
+      codesId: codesId,
+      serverId: serverId ?? this.serverId,
+      lastSeen: lastSeen ?? this.lastSeen,
+      dataUsedGb: dataUsedGb ?? this.dataUsedGb,
+      bloque: bloque ?? this.bloque,
+    );
+  }
 }
 
 class ClientSession {
@@ -235,24 +523,23 @@ class ClientSession {
   final List<VpnServer> servers;
   final bool isDemo;
 
-  ClientSession({
+  const ClientSession({
     required this.code,
     required this.device,
     required this.servers,
-    required this.isDemo,
+    this.isDemo = false,
   });
 
   ClientSession copyWith({
     ActivationCode? code,
     DeviceRecord? device,
     List<VpnServer>? servers,
-    bool? isDemo,
   }) {
     return ClientSession(
       code: code ?? this.code,
       device: device ?? this.device,
       servers: servers ?? this.servers,
-      isDemo: isDemo ?? this.isDemo,
+      isDemo: isDemo,
     );
   }
 }
@@ -282,14 +569,96 @@ class VpnLiveStats {
   });
 
   String get formattedDuration {
-    final h = duration.inHours.toString().padLeft(2, '0');
-    final m = (duration.inMinutes % 60).toString().padLeft(2, '0');
-    final s = (duration.inSeconds % 60).toString().padLeft(2, '0');
-    return '$h:$m:$s';
+    final hours = duration.inHours.toString().padLeft(2, '0');
+    final minutes = (duration.inMinutes % 60).toString().padLeft(2, '0');
+    final seconds = (duration.inSeconds % 60).toString().padLeft(2, '0');
+    return '$hours:$minutes:$seconds';
   }
 
   static String formatSpeed(double kbps) {
-    if (kbps >= 1024) return '${(kbps / 1024).toStringAsFixed(1)} Mo/s';
+    if (kbps >= 1024) {
+      return '${(kbps / 1024).toStringAsFixed(2)} Mo/s';
+    }
     return '${kbps.toStringAsFixed(0)} Ko/s';
+  }
+}
+
+enum SyncStatus {
+  ok,
+  notFound,
+  usedElsewhere,
+  blocked,
+  disabled,
+  expired,
+  quota,
+  noServer,
+  deleted,
+  unbound,
+  unknown,
+}
+
+SyncStatus syncStatusFromString(String raw) {
+  switch (raw) {
+    case 'ok':
+      return SyncStatus.ok;
+    case 'not_found':
+      return SyncStatus.notFound;
+    case 'used_elsewhere':
+      return SyncStatus.usedElsewhere;
+    case 'blocked':
+      return SyncStatus.blocked;
+    case 'disabled':
+      return SyncStatus.disabled;
+    case 'expired':
+      return SyncStatus.expired;
+    case 'quota':
+      return SyncStatus.quota;
+    case 'no_server':
+      return SyncStatus.noServer;
+    case 'deleted':
+      return SyncStatus.deleted;
+    case 'unbound':
+      return SyncStatus.unbound;
+  }
+  return SyncStatus.unknown;
+}
+
+class SyncResult {
+  final SyncStatus status;
+  final ClientSession? session;
+
+  const SyncResult(this.status, [this.session]);
+
+  bool get isOk => status == SyncStatus.ok;
+
+  /// L'accès a été retiré : l'appli doit revenir à l'écran d'activation.
+  bool get isRevoked =>
+      status == SyncStatus.deleted || status == SyncStatus.unbound;
+
+  String get message {
+    switch (status) {
+      case SyncStatus.ok:
+        return '';
+      case SyncStatus.notFound:
+        return 'Code d\'activation introuvable.';
+      case SyncStatus.usedElsewhere:
+        return 'Ce code est déjà activé sur un autre appareil.';
+      case SyncStatus.blocked:
+        return 'Appareil bloqué par l\'administrateur.';
+      case SyncStatus.disabled:
+        return 'Ce code a été désactivé par l\'administrateur.';
+      case SyncStatus.expired:
+        return 'Votre abonnement est expiré.';
+      case SyncStatus.quota:
+        return 'Quota de données épuisé.';
+      case SyncStatus.noServer:
+        return 'Aucun serveur VPN n\'est associé à ce code.';
+      case SyncStatus.deleted:
+        return 'Ce code ou cet appareil a été supprimé par l\'administrateur.';
+      case SyncStatus.unbound:
+        return 'Ce code a été réinitialisé ou activé sur un autre appareil.';
+      case SyncStatus.unknown:
+        return 'Réponse inattendue du serveur.';
+    }
   }
 }
