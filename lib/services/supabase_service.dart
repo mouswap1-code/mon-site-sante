@@ -31,8 +31,6 @@ class SupabaseService {
 
   SupabaseService({http.Client? client}) : _client = client ?? http.Client();
 
-  // Les nouvelles clés Supabase (sb_publishable_...) ne sont pas des JWT :
-  // elles ne doivent être envoyées que dans l'en-tête `apikey`.
   Map<String, String> get _headers => {
         'apikey': supabaseKey,
         if (!supabaseKey.startsWith('sb_'))
@@ -47,6 +45,9 @@ class SupabaseService {
     return cleaned.length > 160 ? '${cleaned.substring(0, 160)}...' : cleaned;
   }
 
+  // ==========================================================
+  //   GESTION DE L'ID UNIQUE DU TÉLÉPHONE
+  // ==========================================================
   Future<String> getOrCreateDeviceId() async {
     final prefs = await SharedPreferences.getInstance();
     final existing = prefs.getString(_prefDeviceId);
@@ -73,6 +74,9 @@ class SupabaseService {
     return 'Mobile Tchiroma Client';
   }
 
+  // ==========================================================
+  //   RESTAURATION & SAUVEGARDE DE LA SESSION
+  // ==========================================================
   Future<ClientSession?> restoreSavedSession() async {
     final prefs = await SharedPreferences.getInstance();
     final codeRaw = prefs.getString(_prefCodeJson);
@@ -125,6 +129,9 @@ class SupabaseService {
     await prefs.remove(_prefIsDemo);
   }
 
+  // ==========================================================
+  //   ACTIVATION DU CODE (LE COEUR DU SYSTÈME)
+  // ==========================================================
   Future<ClientSession> activateCode(String rawCode) async {
     final normalized = rawCode.trim().toUpperCase();
     if (normalized.isEmpty) {
@@ -133,6 +140,7 @@ class SupabaseService {
 
     final deviceId = await getOrCreateDeviceId();
 
+    // --- CODE DÉMO (pour les tests) ---
     if (normalized == demoCode) {
       final demoSession = _buildDemoSession(deviceId);
       await saveSession(demoSession);
@@ -176,10 +184,7 @@ class SupabaseService {
       );
     }
 
-    if (code.isExpired) {
-      throw const SupabaseException('Ce code d\'activation est expiré.');
-    }
-
+    // --- RÈGLE DE FER : 1 code = 1 téléphone ---
     final usedByOtherDevice = code.isUsed &&
         code.deviceActivatedId != null &&
         code.deviceActivatedId!.isNotEmpty &&
@@ -191,7 +196,7 @@ class SupabaseService {
       );
     }
 
-    // 2. Marquer is_used=true et device_activated_id=<device_id>
+    // 2. Verrouiller le code sur ce téléphone
     if (!code.isUsed || code.deviceActivatedId != deviceId) {
       final patchCodeUri = Uri.parse(
         '$supabaseUrl/rest/v1/codes?id=eq.${Uri.encodeComponent(code.id)}',
@@ -225,10 +230,10 @@ class SupabaseService {
       expiresAt: code.expiresAt,
     );
 
-    // 3. Créer ou récupérer l'entrée dans `devices`
+    // 3. Créer ou mettre à jour l'entrée dans `devices`
     final device = await _upsertDevice(
       deviceId: deviceId,
-      codesId: updatedCode.id,
+      codeId: updatedCode.id,
     );
 
     if (device.bloque) {
@@ -237,7 +242,7 @@ class SupabaseService {
       );
     }
 
-    // 4. Récupérer les serveurs associés
+    // 4. Récupérer les serveurs associés au code
     final servers = await _fetchServersForCode(updatedCode);
     if (servers.isEmpty) {
       throw const SupabaseException(
@@ -255,9 +260,12 @@ class SupabaseService {
     return session;
   }
 
+  // ==========================================================
+  //   INSERTION / MISE À JOUR DE L'APPAREIL
+  // ==========================================================
   Future<DeviceRecord> _upsertDevice({
     required String deviceId,
-    required String codesId,
+    required String codeId,
   }) async {
     final getUri = Uri.parse(
       '$supabaseUrl/rest/v1/devices?device_id=eq.${Uri.encodeComponent(deviceId)}&select=*',
@@ -272,6 +280,7 @@ class SupabaseService {
         final existing = DeviceRecord.fromJson(
           Map<String, dynamic>.from(rows.first as Map),
         );
+        // Mise à jour du device existant
         final patchUri = Uri.parse(
           '$supabaseUrl/rest/v1/devices?device_id=eq.${Uri.encodeComponent(deviceId)}',
         );
@@ -279,7 +288,7 @@ class SupabaseService {
           patchUri,
           headers: _headers,
           body: jsonEncode({
-            'codes_id': codesId,
+            'code_id': codeId, // ⚠️ CORRECTION : code_id (sans s)
             'last_seen': DateTime.now().toUtc().toIso8601String(),
           }),
         );
@@ -295,6 +304,7 @@ class SupabaseService {
       }
     }
 
+    // Création d'un nouveau device
     final insertUri = Uri.parse('$supabaseUrl/rest/v1/devices');
     final insertResp = await _client
         .post(
@@ -303,7 +313,7 @@ class SupabaseService {
           body: jsonEncode({
             'device_id': deviceId,
             'nom': _getDeviceDisplayName(),
-            'codes_id': codesId,
+            'code_id': codeId, // ⚠️ CORRECTION : code_id (sans s)
             'last_seen': DateTime.now().toUtc().toIso8601String(),
             'data_used_gb': 0.0,
             'bloque': false,
@@ -323,27 +333,33 @@ class SupabaseService {
     return DeviceRecord(
       deviceId: deviceId,
       nom: _getDeviceDisplayName(),
-      codesId: codesId,
+      codeId: codeId, // ⚠️ CORRECTION : codeId au lieu de codesId
       lastSeen: DateTime.now().toUtc(),
       dataUsedGb: 0.0,
       bloque: false,
     );
   }
 
+  // ==========================================================
+  //   RÉCUPÉRATION DES SERVEURS
+  // ==========================================================
   Future<List<VpnServer>> _fetchServersForCode(ActivationCode code) async {
+    // 1. Extraire les IDs numériques des configs
     final ids = code.configs
         .map((c) => c.serverId.trim())
         .where((id) => id.isNotEmpty)
         .toSet()
         .toList();
 
-    final Uri uri;
     if (ids.isEmpty) {
-      uri = Uri.parse('$supabaseUrl/rest/v1/servers?select=*');
-    } else {
-      final joined = ids.map(Uri.encodeComponent).join(',');
-      uri = Uri.parse('$supabaseUrl/rest/v1/servers?id=in.($joined)&select=*');
+      return [];
     }
+
+    // 2. Construire la requête (IDs numériques sans guillemets)
+    final joined = ids.join(',');
+    final uri = Uri.parse(
+      '$supabaseUrl/rest/v1/servers?id=in.($joined)&select=*',
+    );
 
     final resp = await _client
         .get(uri, headers: _headers)
@@ -361,6 +377,9 @@ class SupabaseService {
         .toList();
   }
 
+  // ==========================================================
+  //   RAFRAÎCHISSEMENT DE LA SESSION
+  // ==========================================================
   Future<ClientSession> refreshSession(ClientSession current) async {
     if (current.isDemo) {
       return current;
@@ -392,6 +411,9 @@ class SupabaseService {
     return updated;
   }
 
+  // ==========================================================
+  //   SYNCHRONISATION DE LA CONSOMMATION
+  // ==========================================================
   Future<DeviceRecord> syncDeviceUsage({
     required ClientSession session,
     required double dataUsedGb,
@@ -412,6 +434,7 @@ class SupabaseService {
       '$supabaseUrl/rest/v1/devices?device_id=eq.${Uri.encodeComponent(session.device.deviceId)}',
     );
 
+    // On envoie la NOUVELLE valeur totale (pas l'incrément)
     final payload = <String, dynamic>{
       'last_seen': now.toIso8601String(),
       'data_used_gb': double.parse(dataUsedGb.toStringAsFixed(4)),
@@ -440,6 +463,9 @@ class SupabaseService {
     );
   }
 
+  // ==========================================================
+  //   CODE DÉMO (POUR LES TESTS)
+  // ==========================================================
   ClientSession _buildDemoSession(String deviceId) {
     final expiry = DateTime.now().add(const Duration(days: 30));
     final code = ActivationCode(
@@ -452,25 +478,7 @@ class SupabaseService {
       expiresAt: expiry,
       configs: [
         ServerConfigQuota(
-          serverId: 'srv-fr-v2ray',
-          jours: 30,
-          quotaGo: 50,
-          expiresAt: expiry,
-        ),
-        ServerConfigQuota(
-          serverId: 'srv-de-ssh',
-          jours: 30,
-          quotaGo: 50,
-          expiresAt: expiry,
-        ),
-        ServerConfigQuota(
-          serverId: 'srv-us-slowdns',
-          jours: 30,
-          quotaGo: 25,
-          expiresAt: expiry,
-        ),
-        ServerConfigQuota(
-          serverId: 'srv-sg-hysteria',
+          serverId: '1',
           jours: 30,
           quotaGo: 50,
           expiresAt: expiry,
@@ -482,7 +490,7 @@ class SupabaseService {
       id: 'demo-device-01',
       deviceId: deviceId,
       nom: _getDeviceDisplayName(),
-      codesId: code.id,
+      codeId: code.id,
       lastSeen: DateTime.now().toUtc(),
       dataUsedGb: 1.42,
       bloque: false,
@@ -490,7 +498,7 @@ class SupabaseService {
 
     const servers = [
       VpnServer(
-        id: 'srv-fr-v2ray',
+        id: '1',
         nom: 'Paris Premium WS',
         type: 'V2Ray',
         data: {
@@ -502,47 +510,6 @@ class SupabaseService {
           'wsPath': '/tchiroma-ws',
           'SNI': 'cdn-fr.tchiroma.net',
           'ServerUser': 'b8f4e2a1-9c12-4d34-9b10-tchiroma0001',
-        },
-      ),
-      VpnServer(
-        id: 'srv-de-ssh',
-        nom: 'Francfort SSH + SSL',
-        type: 'SSH',
-        data: {
-          'Flag': '🇩🇪',
-          'ServerIP': 'de1.tchiroma.net',
-          'ServerPort': '22',
-          'SSLPort': '443',
-          'SNI': 'm.google.com',
-          'ServerUser': 'tch_vip01',
-          'ServerPass': '••••••••',
-          'Payload':
-              'GET wss://[host]/ HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]',
-        },
-      ),
-      VpnServer(
-        id: 'srv-us-slowdns',
-        nom: 'New York SlowDNS',
-        type: 'SlowDNS',
-        data: {
-          'Flag': '🇺🇸',
-          'ServerIP': 'us1.tchiroma.net',
-          'ServerPort': '5300',
-          'SlowDns': 'ns1.tchiroma.net',
-          'ServerUser': 'tch_dns01',
-          'ServerPass': '••••••••',
-        },
-      ),
-      VpnServer(
-        id: 'srv-sg-hysteria',
-        nom: 'Singapour Hysteria UDP',
-        type: 'Hysteria',
-        data: {
-          'Flag': '🇸🇬',
-          'ServerIP': 'sg1.tchiroma.net',
-          'ServerPort': '36712',
-          'SNI': 'bing.com',
-          'ServerUser': 'tch_hy_auth_9981',
         },
       ),
     ];
