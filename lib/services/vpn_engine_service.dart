@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -14,7 +13,9 @@ class VpnEngineService extends ChangeNotifier {
   );
 
   final SupabaseService _supabaseService;
-  final Random _random = Random();
+  int _lastTx = 0;
+  int _lastRx = 0;
+  bool _polling = false;
 
   ClientSession? _session;
   VpnServer? _selectedServer;
@@ -27,8 +28,17 @@ class VpnEngineService extends ChangeNotifier {
   DateTime? _lastSyncAt;
   bool _isSyncing = false;
 
+  // Consommation (Go) pas encore envoyée au panel.
+  double _pendingGb = 0;
+  SyncStatus _syncStatus = SyncStatus.ok;
+  String? _accessMessage;
+  String? _revokedMessage;
+  String? _syncError;
+  String? _crashReport;
+  bool _crashChecked = false;
+
   Timer? _statsTimer;
-  Timer? _syncTimer;
+  Timer? _pollTimer;
 
   VpnEngineService(this._supabaseService);
 
@@ -38,15 +48,29 @@ class VpnEngineService extends ChangeNotifier {
   VpnLiveStats get stats => _stats;
   bool get killSwitchEnabled => _killSwitchEnabled;
   bool get usingNativeEngine => _usingNativeEngine;
-  String? get errorMessage => _errorMessage;
+  String? get errorMessage => _errorMessage ?? _crashReport;
   String get generatedConfig => _generatedConfig;
   DateTime? get lastSyncAt => _lastSyncAt;
   bool get isSyncing => _isSyncing;
+  SyncStatus get syncStatus => _syncStatus;
+
+  /// Message affiché quand le panel a suspendu l'accès (bloqué, expiré...).
+  String? get accessMessage => _accessMessage;
+
+  /// Dernière erreur réseau de synchronisation (null si tout va bien).
+  String? get syncError => _syncError;
 
   bool get isConnected => _status == VpnTunnelStatus.connected;
   bool get isBusy =>
       _status == VpnTunnelStatus.connecting ||
       _status == VpnTunnelStatus.disconnecting;
+
+  /// Retourne (une seule fois) le message d'un accès retiré par le panel.
+  String? takeRevokedMessage() {
+    final m = _revokedMessage;
+    _revokedMessage = null;
+    return m;
+  }
 
   void setSession(ClientSession? newSession) {
     _session = newSession;
@@ -60,7 +84,35 @@ class VpnEngineService extends ChangeNotifier {
       _selectedServer = null;
       _generatedConfig = '';
     }
+
+    if (newSession == null) {
+      _pollTimer?.cancel();
+      _pollTimer = null;
+      _accessMessage = null;
+      _syncStatus = SyncStatus.ok;
+      _pendingGb = 0;
+    } else {
+      _pollTimer ??= Timer.periodic(const Duration(seconds: 45), (_) {
+        syncNow();
+      });
+      if (!_crashChecked) {
+        _crashChecked = true;
+        _checkLastCrash();
+      }
+    }
     notifyListeners();
+  }
+
+  /// Affiche la cause du dernier arrêt anormal de l'application (s'il y en a eu).
+  Future<void> _checkLastCrash() async {
+    try {
+      final r = await _nativeChannel.invokeMethod<String>('lastCrash');
+      if (r != null && r.trim().isNotEmpty) {
+        final t = r.length > 1500 ? r.substring(0, 1500) : r;
+        _crashReport = 'Rapport du dernier arrêt (envoyez une capture) :\n$t';
+        notifyListeners();
+      }
+    } catch (_) {}
   }
 
   void selectServer(VpnServer server) {
@@ -75,167 +127,89 @@ class VpnEngineService extends ChangeNotifier {
     notifyListeners();
   }
 
-  // ==========================================================
-  //   GÉNÉRATION DE LA CONFIGURATION SELON LE TYPE
-  // ==========================================================
+  // ---------------------------------------------------------------------
+  // Génération des configurations (selon les types du panel)
+  // ---------------------------------------------------------------------
+
   String generateServerConfig(VpnServer server) {
-    final typeUpper = server.type.toUpperCase();
-
-    // 1. V2RAY / XRAY
-    if (typeUpper.contains('V2RAY') || typeUpper.contains('XRAY')) {
-      return _buildV2RayConfig(server);
+    switch (server.protocol) {
+      case 'v2ray':
+        return _v2rayConfig(server);
+      case 'slowdns':
+        return _slowDnsConfig(server);
+      case 'hysteria':
+        return _hysteriaConfig(server);
+      case 'udp':
+        return _udpConfig(server);
     }
-
-    // 2. SLOWDNS
-    if (typeUpper.contains('SLOWDNS')) {
-      return _buildSlowDnsConfig(server);
-    }
-
-    // 3. HYSTERIA
-    if (typeUpper.contains('HYSTERIA')) {
-      return _buildHysteriaConfig(server);
-    }
-
-    // 4. SSH + PAYLOAD + WS (par défaut)
-    return _buildSshPayloadConfig(server);
+    return _sshProfile(server);
   }
 
-  // ==========================================================
-  //   SSH + PAYLOAD + WS
-  // ==========================================================
-  String _buildSshPayloadConfig(VpnServer server) {
-    String payload = server.payload;
-
-    if (payload.isEmpty) {
-      payload = _getDefaultPayload();
-    }
-
-    final config = {
-      'host': server.serverIp,
-      'port': int.tryParse(server.serverPort) ?? 80,
-      'username': server.serverUser,
-      'password': server.serverPass,
-      'payload': payload,
-    };
-
-    return const JsonEncoder.withIndent('  ').convert(config);
-  }
-
-  String _getDefaultPayload() {
-    return 'GET / HTTP/1.1[crlf]FoxNews.com;www.epicgames.com;us.shop.battle.net;unity3d.com;www.icloud.com;www.bing.com;www.samsung.com;store.nintendo.com.br;www.garena.com;n41-06-05.opera-mini.net[crlf]Host: m.batch.com[crlf][crlf]X / HTTP/1.1[crlf]FoxNews.com;www.epicgames.com;us.shop.battle.net;unity3d.com;www.icloud.com;www.bing.com;www.samsung.com;store.nintendo.com.br;www.garena.com;n41-06-05.opera-mini.net[crlf]Host: [host][crlf][crlf]GET /ermano HTTP/1.1[crlf]Host: d1ojnuo5c1whd1.cloudfront.net[crlf]Backend: crashlyticsreports-pa.googleapis.com[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf]User-agent:[ua][crlf][crlf]';
-  }
-
-  // ==========================================================
-  //   V2RAY (Config complète)
-  // ==========================================================
-  String _buildV2RayConfig(VpnServer server) {
+  String _v2rayConfig(VpnServer server) {
     if (server.v2rayJson.trim().isNotEmpty) {
       try {
         final parsed = jsonDecode(server.v2rayJson);
         return const JsonEncoder.withIndent('  ').convert(parsed);
-      } catch (_) {}
+      } catch (_) {
+        return server.v2rayJson;
+      }
     }
-
     final v2rayMap = {
-      'dns': {
-        'servers': [
-          'https://1.1.1.1/dns-query',
-          'https://dns.google/dns-query',
-        ]
-      },
       'inbounds': [
         {
-          'listen': '0.0.0.0',
-          'port': '1080',
-          'protocol': 'dokodemo-door',
-          'settings': {'network': 'tcp,udp', 'followRedirect': true},
-          'tag': 'tun-inbound'
-        },
-        {
-          'listen': '127.0.0.1',
-          'port': '10808',
+          'port': 10808,
           'protocol': 'socks',
           'settings': {'auth': 'noauth', 'udp': true},
-          'tag': 'socks-inbound'
-        }
+        },
       ],
-      'log': {'loglevel': 'warning'},
       'outbounds': [
         {
-          'mux': {'enabled': false},
-          'protocol': 'trojan',
+          'protocol': 'vless',
           'settings': {
-            'servers': [
+            'vnext': [
               {
                 'address': server.serverIp,
-                'password': server.serverPass,
-                'port': int.tryParse(server.serverPort) ?? 8443
-              }
-            ]
+                'port': int.tryParse(server.serverPort) ?? 443,
+                'users': [
+                  {
+                    'id': server.serverUser.isNotEmpty
+                        ? server.serverUser
+                        : 'tchiroma-uuid',
+                    'encryption': 'none',
+                  },
+                ],
+              },
+            ],
           },
           'streamSettings': {
             'network': 'ws',
             'security': 'tls',
             'tlsSettings': {
-              'allowInsecure': true,
-              'alpn': ['http/1.1'],
-              'serverName':
-                  server.sni.isNotEmpty ? server.sni : server.serverIp
+              'serverName': server.sni.isNotEmpty ? server.sni : server.wsHost,
             },
             'wsSettings': {
+              'path': server.wsPath,
               'headers': {
                 'Host':
-                    server.wsHost.isNotEmpty ? server.wsHost : server.sni
+                    server.wsHost.isNotEmpty ? server.wsHost : server.serverIp,
               },
-              'path': server.wsPath.isNotEmpty ? server.wsPath : '/'
-            }
+            },
           },
-          'tag': 'Trojan_Main'
         },
-        {'protocol': 'freedom', 'tag': 'direct'},
-        {'protocol': 'blackhole', 'tag': 'block'}
       ],
-      'policy': {
-        'levels': {
-          '0': {
-            'bufferSize': 10240,
-            'connIdle': 300,
-            'downlinkOnly': 5,
-            'handshake': 4,
-            'uplinkOnly': 2
-          }
-        },
-        'system': {
-          'statsInboundDownlink': false,
-          'statsInboundUplink': false,
-          'statsOutboundDownlink': false,
-          'statsOutboundUplink': false
-        }
-      },
-      'routing': {
-        'domainStrategy': 'IPIfNonMatch',
-        'rules': [
-          {'outboundTag': 'direct', 'protocol': ['dns'], 'type': 'field'},
-          {
-            'inboundTag': ['tun-inbound', 'socks-inbound'],
-            'outboundTag': 'Trojan_Main',
-            'type': 'field'
-          }
-        ]
-      }
     };
-
     return const JsonEncoder.withIndent('  ').convert(v2rayMap);
   }
 
-  // ==========================================================
-  //   SLOWDNS
-  // ==========================================================
-  String _buildSlowDnsConfig(VpnServer server) {
+  String _slowDnsConfig(VpnServer server) {
+    final ns = server.nameServer.isNotEmpty
+        ? server.nameServer
+        : 'ns1.tchiroma.net';
     return [
       '# TCHIROMA SlowDNS Config',
       'server_name=${server.nom}',
-      'dns_nameserver=${server.slowDns.isNotEmpty ? server.slowDns : "ns1.tchiroma.net"}',
+      'dns_nameserver=$ns',
+      if (server.slowChave.isNotEmpty) 'public_key=${server.slowChave}',
       'tunnel_host=${server.serverIp}',
       'tunnel_port=${server.serverPort}',
       'ssh_user=${server.serverUser}',
@@ -244,30 +218,209 @@ class VpnEngineService extends ChangeNotifier {
     ].join('\n');
   }
 
-  // ==========================================================
-  //   HYSTERIA
-  // ==========================================================
-  String _buildHysteriaConfig(VpnServer server) {
-    final hysteriaMap = {
-      'server': '${server.serverIp}:${server.serverPort}',
-      'auth': server.serverUser,
+  String _hysteriaConfig(VpnServer server) {
+    final Map<String, dynamic> hysteriaMap = {
+      'server': server.hysteriaServer.isNotEmpty
+          ? server.hysteriaServer
+          : '${server.serverIp}:${server.serverPort}',
+      'auth':
+          server.hysteriaAuth.isNotEmpty ? server.hysteriaAuth : server.serverUser,
       'tls': {
-        'sni': server.sni.isNotEmpty ? server.sni : 'bing.com',
+        'sni': server.hysteriaSni.isNotEmpty ? server.hysteriaSni : 'bing.com',
         'insecure': true,
       },
       'bandwidth': {'up': '50 mbps', 'down': '150 mbps'},
       'socks5': {'listen': '127.0.0.1:10808'},
+      if (server.hysteriaReceiveWindow.isNotEmpty)
+        'receiveWindow': server.hysteriaReceiveWindow,
     };
     return const JsonEncoder.withIndent('  ').convert(hysteriaMap);
   }
 
-  // ==========================================================
-  //   CONNEXION
-  // ==========================================================
+  String _udpConfig(VpnServer server) {
+    return [
+      '# TCHIROMA UDP Profile',
+      'profile_name=${server.nom}',
+      'server=${server.udpServer.isNotEmpty ? server.udpServer : '${server.serverIp}:${server.serverPort}'}',
+      if (server.udpAuth.isNotEmpty) 'auth=${server.udpAuth}',
+      if (server.udpObfs.isNotEmpty) 'obfs=${server.udpObfs}',
+      if (server.udpBuffer.isNotEmpty) 'buffer=${server.udpBuffer}',
+      if (server.udpDown.isNotEmpty) 'down=${server.udpDown}',
+      if (server.udpUp.isNotEmpty) 'up=${server.udpUp}',
+    ].join('\n');
+  }
+
+  String _sshProfile(VpnServer server) {
+    final p = server.protocol;
+    final isWs = p == 'websocket';
+    final isRt = p == 'request';
+
+    final host = isWs
+        ? (server.wsHost.isNotEmpty ? server.wsHost : server.serverIp)
+        : isRt
+            ? (server.rtHost.isNotEmpty ? server.rtHost : server.serverIp)
+            : server.serverIp;
+
+    String rawPayload;
+    if (isWs) {
+      rawPayload =
+          server.wsPayload.isNotEmpty ? server.wsPayload : server.payload;
+      if (rawPayload.isEmpty) {
+        rawPayload =
+            'GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]';
+      }
+    } else if (isRt) {
+      rawPayload =
+          server.rtPayload.isNotEmpty ? server.rtPayload : server.payload;
+    } else {
+      rawPayload = server.payload;
+    }
+
+    final resolvedPayload = rawPayload
+        .replaceAll('[host]', host)
+        .replaceAll('[sni]', server.sni)
+        .replaceAll('[crlf]', r'\r\n');
+
+    return [
+      '# TCHIROMA ${server.typeLabel} Profile',
+      'profile_name=${server.nom}',
+      'server_ip=${server.serverIp}',
+      'ssh_port=${server.serverPort}',
+      if (p == 'ssh_ssl' || p == 'ssh_ssl_payload')
+        'ssl_port=${server.sslPort}',
+      if (server.sni.isNotEmpty) 'sni=${server.sni}',
+      if (p == 'ssh_proxy' && server.proxyIp.isNotEmpty)
+        'proxy=${server.proxyIp}:${server.proxyPort}',
+      if (isWs) 'ws_host=$host',
+      if (isWs) 'ws_port=${server.wsPort}',
+      if (isWs) 'ws_path=${server.wsPath}',
+      if (isWs && server.wsBackend.isNotEmpty)
+        'ws_backend=${server.wsBackend}',
+      if (isWs && server.wsExtraHeaders.isNotEmpty)
+        'ws_headers=${server.wsExtraHeaders}',
+      if (isRt) 'request_host=$host:${server.rtPort}',
+      'username=${server.serverUser}',
+      if (resolvedPayload.isNotEmpty) 'payload=$resolvedPayload',
+    ].join('\n');
+  }
+
+  // ---------------------------------------------------------------------
+  // Synchronisation avec le panel
+  // ---------------------------------------------------------------------
+
+  /// Interroge Supabase et applique la réponse. Retourne true si l'accès
+  /// est valide. Lève une exception en cas d'erreur réseau.
+  Future<bool> _refreshAccess({double delta = 0}) async {
+    final s = _session;
+    if (s == null) return false;
+
+    final result = await _supabaseService.syncSession(
+      s,
+      deltaGb: delta,
+      serverId: _selectedServer?.id,
+    );
+    if (_session == null) return false; // déconnecté pendant l'attente
+
+    _lastSyncAt = DateTime.now();
+    await _applySync(result);
+    return result.isOk;
+  }
+
+  Future<void> _applySync(SyncResult result) async {
+    _syncStatus = result.status;
+
+    if (result.isRevoked) {
+      await _revoke(result.message);
+      return;
+    }
+
+    final previousId = _selectedServer?.id;
+    final fresh = result.session;
+    if (fresh != null) {
+      _session = fresh;
+      if (fresh.servers.isNotEmpty) {
+        _selectedServer = fresh.servers.firstWhere(
+          (s) => s.id == previousId,
+          orElse: () => fresh.servers.first,
+        );
+        _generatedConfig = generateServerConfig(_selectedServer!);
+      } else {
+        _selectedServer = null;
+        _generatedConfig = '';
+      }
+    }
+
+    if (result.isOk) {
+      _accessMessage = null;
+      if (_status == VpnTunnelStatus.connected &&
+          previousId != null &&
+          _selectedServer?.id != previousId) {
+        await _handleForcedTermination(
+          'Ce serveur n\'est plus disponible pour votre compte.',
+        );
+        return;
+      }
+    } else {
+      _accessMessage = result.message;
+      if (_status == VpnTunnelStatus.connected) {
+        await _handleForcedTermination(result.message);
+        return;
+      }
+    }
+    notifyListeners();
+  }
+
+  /// Accès retiré (code supprimé, réinitialisé, appareil supprimé) :
+  /// on coupe tout et on retourne à l'écran d'activation.
+  Future<void> _revoke(String message) async {
+    _statsTimer?.cancel();
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    try {
+      await _nativeChannel.invokeMethod<void>('stopVpn');
+    } catch (_) {}
+    await _supabaseService.clearSession();
+
+    _session = null;
+    _selectedServer = null;
+    _generatedConfig = '';
+    _status = VpnTunnelStatus.disconnected;
+    _stats = const VpnLiveStats();
+    _errorMessage = null;
+    _accessMessage = null;
+    _pendingGb = 0;
+    _revokedMessage = message;
+    notifyListeners();
+  }
+
+  Future<void> syncNow() async {
+    if (_session == null || _isSyncing) return;
+
+    _isSyncing = true;
+    _syncError = null;
+    notifyListeners();
+
+    final delta = _pendingGb;
+    try {
+      await _refreshAccess(delta: delta);
+      final left = _pendingGb - delta;
+      _pendingGb = left < 0 ? 0.0 : left;
+    } on SupabaseException catch (e) {
+      _syncError = e.message; // hors ligne : on réessaiera à la prochaine synchro
+    } catch (e) {
+      _syncError = e.toString();
+    } finally {
+      _isSyncing = false;
+      notifyListeners();
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Connexion
+  // ---------------------------------------------------------------------
+
   Future<void> connect() async {
-    final activeSession = _session;
-    final server = _selectedServer;
-    if (activeSession == null || server == null) {
+    if (_session == null || _selectedServer == null) {
       _errorMessage = 'Aucun serveur sélectionné.';
       _status = VpnTunnelStatus.error;
       notifyListeners();
@@ -275,74 +428,81 @@ class VpnEngineService extends ChangeNotifier {
     }
 
     _errorMessage = null;
+    _crashReport = null;
     _status = VpnTunnelStatus.connecting;
     notifyListeners();
 
     try {
-      final refreshed = await _supabaseService.refreshSession(activeSession);
-      _session = refreshed;
+      // Vérification fraîche auprès du panel avant d'ouvrir le tunnel
+      bool ok;
+      try {
+        ok = await _refreshAccess();
+      } on SupabaseException catch (e) {
+        // Pas d'internet (forfait épuisé) : on autorise la connexion avec la
+        // dernière situation connue. Le panel sera synchronisé plus tard.
+        if (!e.message.startsWith('Impossible de joindre')) rethrow;
+        final cur = _session;
+        if (cur == null) return;
+        if (cur.code.isExpired) {
+          _status = VpnTunnelStatus.error;
+          _errorMessage = 'Votre code a expiré.';
+          notifyListeners();
+          return;
+        }
+        _syncError = e.message;
+        ok = true;
+      }
+      if (_session == null) return; // accès retiré : retour à l'activation
 
-      if (refreshed.device.bloque) {
+      if (!ok) {
         _status = VpnTunnelStatus.error;
-        _errorMessage =
-            'Connexion refusée : appareil bloqué par l\'administrateur.';
+        _errorMessage = _accessMessage ?? 'Accès refusé.';
         notifyListeners();
         return;
       }
 
-      if (refreshed.code.isExpired || !refreshed.code.actif) {
+      final server = _selectedServer;
+      if (server == null) {
         _status = VpnTunnelStatus.error;
-        _errorMessage = 'Votre abonnement est expiré ou désactivé.';
-        notifyListeners();
-        return;
-      }
-
-      if (refreshed.code.isPaused) {
-        _status = VpnTunnelStatus.error;
-        _errorMessage = 'Votre compte est en pause. Contactez le support.';
-        notifyListeners();
-        return;
-      }
-
-      final quota = refreshed.code.quotaForServer(server.id);
-      if (quota != null &&
-          quota.quotaGo > 0 &&
-          refreshed.device.dataUsedGb >= quota.quotaGo) {
-        _status = VpnTunnelStatus.error;
-        _errorMessage =
-            'Quota de données dépassé (${refreshed.device.dataUsedGb.toStringAsFixed(2)} / ${quota.quotaGo.toStringAsFixed(1)} Go).';
+        _errorMessage = 'Ce serveur n\'est plus disponible pour votre compte.';
         notifyListeners();
         return;
       }
 
       _generatedConfig = generateServerConfig(server);
 
-      // Appel au module natif Android
-      bool nativeStarted = false;
-      try {
-        final result = await _nativeChannel.invokeMethod<bool>('startVpn', {
-          'serverId': server.id,
-          'serverName': server.nom,
-          'type': server.type,
-          'config': _generatedConfig,
-          'killSwitch': _killSwitchEnabled,
-        });
-        nativeStarted = result == true;
-      } on MissingPluginException {
-        nativeStarted = false;
-      } catch (_) {
-        nativeStarted = false;
+      final native = _nativeConfig(server);
+      if (native == null) {
+        _status = VpnTunnelStatus.error;
+        _errorMessage =
+            'Le protocole ${server.typeLabel} n\'est pas encore disponible dans cette version.';
+        notifyListeners();
+        return;
       }
 
-      _usingNativeEngine = nativeStarted;
-      await Future<void>.delayed(const Duration(milliseconds: 850));
+      try {
+        await _nativeChannel.invokeMethod<bool>('startVpn', {
+          'serverName': server.nom,
+          'cfg': jsonEncode(native),
+        });
+      } on PlatformException catch (e) {
+        _status = VpnTunnelStatus.error;
+        _errorMessage = e.message ?? 'Connexion impossible.';
+        notifyListeners();
+        return;
+      } on MissingPluginException {
+        _status = VpnTunnelStatus.error;
+        _errorMessage =
+            'Moteur VPN natif absent : installez l\'APK construit par GitHub Actions.';
+        notifyListeners();
+        return;
+      }
 
+      _usingNativeEngine = true;
+      _lastTx = 0;
+      _lastRx = 0;
       _status = VpnTunnelStatus.connected;
-      _stats = const VpnLiveStats(
-        pingMs: 38,
-        downloadKbps: 1420,
-        uploadKbps: 310,
-      );
+      _stats = const VpnLiveStats();
       _startTimers();
       await syncNow();
       notifyListeners();
@@ -355,78 +515,136 @@ class VpnEngineService extends ChangeNotifier {
 
   void _startTimers() {
     _statsTimer?.cancel();
-    _syncTimer?.cancel();
 
-    _statsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (_status != VpnTunnelStatus.connected) return;
+    _statsTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
+      if (_status != VpnTunnelStatus.connected || _polling) return;
+      _polling = true;
+      try {
+        final m = await _nativeChannel
+            .invokeMapMethod<String, dynamic>('getStats');
+        if (m == null || _status != VpnTunnelStatus.connected) return;
 
-      final downKbps = 650 + _random.nextDouble() * 3400;
-      final upKbps = 120 + _random.nextDouble() * 820;
-      final ping = 26 + _random.nextInt(42);
-      final deltaBytes = ((downKbps + upKbps) * 1024 / 8).round();
-
-      _stats = VpnLiveStats(
-        pingMs: ping,
-        downloadKbps: downKbps,
-        uploadKbps: upKbps,
-        sessionBytes: _stats.sessionBytes + deltaBytes,
-        duration: _stats.duration + const Duration(seconds: 1),
-      );
-
-      final currentSession = _session;
-      if (currentSession != null) {
-        final addedGb = deltaBytes / (1024 * 1024 * 1024);
-        final nextGb = currentSession.device.dataUsedGb + addedGb;
-        _session = currentSession.copyWith(
-          device: currentSession.device.copyWith(dataUsedGb: nextGb),
-        );
-
-        final quota = _selectedServer != null
-            ? currentSession.code.quotaForServer(_selectedServer!.id)
-            : null;
-        if (quota != null && quota.quotaGo > 0 && nextGb >= quota.quotaGo) {
-          _handleForcedTermination(
-            'Quota data atteint (${quota.quotaGo.toStringAsFixed(1)} Go). Tunnel fermé.',
+        if (m['phase'] != 'running') {
+          await _handleForcedTermination(
+            (m['error'] as String?) ?? 'Tunnel VPN interrompu.',
           );
           return;
         }
+
+        final tx = (m['tx'] as num?)?.toInt() ?? 0;
+        final rx = (m['rx'] as num?)?.toInt() ?? 0;
+        final dTx = tx >= _lastTx ? tx - _lastTx : 0;
+        final dRx = rx >= _lastRx ? rx - _lastRx : 0;
+        _lastTx = tx;
+        _lastRx = rx;
+
+        _stats = VpnLiveStats(
+          pingMs: (m['pingMs'] as num?)?.toInt() ?? 0,
+          downloadKbps: dRx * 8 / 1000,
+          uploadKbps: dTx * 8 / 1000,
+          sessionBytes: tx + rx,
+          duration: _stats.duration + const Duration(seconds: 1),
+        );
+
+        final currentSession = _session;
+        if (currentSession != null) {
+          final addedGb = (dTx + dRx) / (1024 * 1024 * 1024);
+          _pendingGb += addedGb;
+          final nextGb = currentSession.device.dataUsedGb + addedGb;
+          _session = currentSession.copyWith(
+            device: currentSession.device.copyWith(dataUsedGb: nextGb),
+          );
+
+          final quota = _selectedServer != null
+              ? currentSession.code.quotaForServer(_selectedServer!.id)
+              : null;
+          if (quota != null && quota.quotaGo > 0 && nextGb >= quota.quotaGo) {
+            await _handleForcedTermination(
+              'Quota data atteint (${quota.quotaGo.toStringAsFixed(1)} Go). Tunnel fermé.',
+            );
+            return;
+          }
+        }
+        notifyListeners();
+      } catch (_) {
+        // appel natif indisponible : on réessaie au prochain tick
+      } finally {
+        _polling = false;
       }
-
-      notifyListeners();
-    });
-
-    _syncTimer = Timer.periodic(const Duration(seconds: 60), (_) {
-      syncNow();
     });
   }
 
-  Future<void> syncNow() async {
-    final currentSession = _session;
-    if (currentSession == null || _isSyncing) return;
+  int _port(String v, int def) => int.tryParse(v.trim()) ?? def;
 
-    _isSyncing = true;
-    notifyListeners();
+  /// Configuration envoyée au moteur natif, ou null si le protocole
+  /// n'est pas encore pris en charge.
+  Map<String, dynamic>? _nativeConfig(VpnServer s) {
+    final p = s.protocol;
 
-    try {
-      final updatedDevice = await _supabaseService.syncDeviceUsage(
-        session: currentSession,
-        dataUsedGb: currentSession.device.dataUsedGb,
-        serverId: _selectedServer?.id,
-      );
-      _session = currentSession.copyWith(device: updatedDevice);
-      _lastSyncAt = DateTime.now();
-
-      if (updatedDevice.bloque && _status == VpnTunnelStatus.connected) {
-        await _handleForcedTermination(
-          'Appareil bloqué par le panel d\'administration.',
-        );
-      }
-    } catch (_) {
-      // Silencieux
-    } finally {
-      _isSyncing = false;
-      notifyListeners();
+    if (p == 'v2ray') {
+      return {'engine': 'xray', 'xray': _v2rayConfig(s)};
     }
+
+    String connectHost = s.serverIp;
+    int connectPort = _port(s.serverPort, 22);
+    bool tls = false;
+    String sni = s.sni;
+    String payload = '';
+    String payloadHost = s.serverIp;
+
+    switch (p) {
+      case 'ssh':
+        break;
+      case 'ssh_ssl':
+        connectPort = _port(s.sslPort, 443);
+        tls = true;
+        break;
+      case 'ssh_ssl_payload':
+        connectPort = _port(s.sslPort, 443);
+        tls = true;
+        payload = s.payload;
+        break;
+      case 'websocket':
+        connectHost = s.wsHost.isNotEmpty ? s.wsHost : s.serverIp;
+        connectPort = _port(s.wsPort, 80);
+        tls = connectPort == 443;
+        payloadHost = connectHost;
+        payload = s.wsPayload.isNotEmpty ? s.wsPayload : s.payload;
+        if (payload.isEmpty) {
+          final path = s.wsPath.isNotEmpty ? s.wsPath : '/';
+          payload = 'GET $path HTTP/1.1[crlf]Host: [host][crlf]'
+              'Upgrade: websocket[crlf]Connection: Upgrade[crlf]'
+              '${s.wsExtraHeaders.isNotEmpty ? '${s.wsExtraHeaders}[crlf]' : ''}'
+              '[crlf]';
+        }
+        break;
+      case 'request':
+        connectHost = s.rtHost.isNotEmpty ? s.rtHost : s.serverIp;
+        connectPort = _port(s.rtPort, 80);
+        tls = connectPort == 443;
+        payloadHost = connectHost;
+        payload = s.rtPayload.isNotEmpty ? s.rtPayload : s.payload;
+        break;
+      default:
+        return null; // ssh_proxy, slowdns, udp, hysteria : à venir
+    }
+
+    if (tls && sni.isEmpty) sni = connectHost;
+
+    return {
+      'engine': 'ssh',
+      'ssh': {
+        'connectHost': connectHost,
+        'connectPort': connectPort,
+        'tls': tls,
+        'sni': tls ? sni : '',
+        'payload': payload,
+        'host': payloadHost,
+        'port': _port(s.serverPort, 22),
+        'user': s.serverUser.trim(),
+        'pass': s.serverPass.trim(),
+      },
+    };
   }
 
   Future<void> disconnect() async {
@@ -435,7 +653,6 @@ class VpnEngineService extends ChangeNotifier {
     notifyListeners();
 
     _statsTimer?.cancel();
-    _syncTimer?.cancel();
 
     try {
       await _nativeChannel.invokeMethod<void>('stopVpn');
@@ -443,15 +660,35 @@ class VpnEngineService extends ChangeNotifier {
 
     await syncNow();
 
-    _status = VpnTunnelStatus.disconnected;
+    if (_session != null) {
+      _status = VpnTunnelStatus.disconnected;
+      _stats = const VpnLiveStats();
+      _errorMessage = null;
+      notifyListeners();
+    }
+  }
+
+  Future<void> simulateTunnelDrop() async {
+    _statsTimer?.cancel();
+
+    try {
+      await _nativeChannel.invokeMethod<void>('stopVpn');
+    } catch (_) {}
+
+    if (_killSwitchEnabled) {
+      _status = VpnTunnelStatus.killSwitchTriggered;
+      _errorMessage =
+          'Coupure détectée : Kill Switch activé, trafic bloqué pour éviter toute fuite IP.';
+    } else {
+      _status = VpnTunnelStatus.error;
+      _errorMessage = 'Tunnel VPN interrompu de manière inattendue.';
+    }
     _stats = const VpnLiveStats();
-    _errorMessage = null;
     notifyListeners();
   }
 
   Future<void> _handleForcedTermination(String reason) async {
     _statsTimer?.cancel();
-    _syncTimer?.cancel();
     try {
       await _nativeChannel.invokeMethod<void>('stopVpn');
     } catch (_) {}
@@ -476,7 +713,7 @@ class VpnEngineService extends ChangeNotifier {
   @override
   void dispose() {
     _statsTimer?.cancel();
-    _syncTimer?.cancel();
+    _pollTimer?.cancel();
     super.dispose();
   }
 }
