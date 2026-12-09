@@ -31,12 +31,21 @@ class SupabaseService {
 
   SupabaseService({http.Client? client}) : _client = client ?? http.Client();
 
-  Map<String, String> get _headers => const {
+  // Les nouvelles clés Supabase (sb_publishable_...) ne sont pas des JWT :
+  // elles ne doivent être envoyées que dans l'en-tête `apikey`.
+  Map<String, String> get _headers => {
         'apikey': supabaseKey,
-        'Authorization': 'Bearer $supabaseKey',
+        if (!supabaseKey.startsWith('sb_'))
+          'Authorization': 'Bearer $supabaseKey',
         'Content-Type': 'application/json',
         'Prefer': 'return=representation',
       };
+
+  String _shortBody(String body) {
+    final cleaned = body.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (cleaned.isEmpty) return '';
+    return cleaned.length > 160 ? '${cleaned.substring(0, 160)}...' : cleaned;
+  }
 
   Future<String> getOrCreateDeviceId() async {
     final prefs = await SharedPreferences.getInstance();
@@ -148,7 +157,7 @@ class SupabaseService {
 
     if (codeResp.statusCode < 200 || codeResp.statusCode >= 300) {
       throw SupabaseException(
-        'Erreur Supabase (${codeResp.statusCode}) lors de la vérification du code.',
+        'Erreur Supabase (${codeResp.statusCode}) lors de la vérification du code. ${_shortBody(codeResp.body)}',
       );
     }
 
