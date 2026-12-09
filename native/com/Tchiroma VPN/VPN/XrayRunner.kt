@@ -32,8 +32,16 @@ class XrayRunner(private val ctx: Context) {
         } catch (_: ClassNotFoundException) {
             throw IllegalStateException("Moteur Xray absent de cette version de l'application.")
         }
+        // 2e argument = clé XUDP : exactement 32 octets, encodés en base64 (URL, sans "=").
+        val androidId = try {
+            android.provider.Settings.Secure.getString(ctx.contentResolver, android.provider.Settings.Secure.ANDROID_ID)
+        } catch (_: Throwable) { null } ?: "tchiroma"
+        val key32 = java.security.MessageDigest.getInstance("SHA-256").digest(("tchiroma:" + androidId).toByteArray())
+        val baseKey = android.util.Base64.encodeToString(
+            key32, android.util.Base64.NO_PADDING or android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP
+        )
         lib.methods.firstOrNull { it.name == "initCoreEnv" }
-            ?.invoke(null, ctx.filesDir.absolutePath, "tchiroma")
+            ?.invoke(null, ctx.filesDir.absolutePath, baseKey)
 
         val hc = Class.forName("libv2ray.CoreCallbackHandler")
         val handler = Proxy.newProxyInstance(hc.classLoader, arrayOf(hc)) { _, m, _ ->
