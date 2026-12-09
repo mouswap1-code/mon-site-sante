@@ -29,16 +29,13 @@ class _ServersScreenState extends State<ServersScreen> {
   bool _isRefreshing = false;
 
   Future<void> _refresh() async {
-    final session = widget.vpnEngine.session;
-    if (session == null) return;
     setState(() => _isRefreshing = true);
     try {
-      final updated = await widget.supabaseService.refreshSession(session);
-      widget.vpnEngine.setSession(updated);
-    } catch (e) {
-      if (mounted) {
+      await widget.vpnEngine.syncNow();
+      final err = widget.vpnEngine.syncError;
+      if (err != null && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Actualisation échouée : $e')),
+          SnackBar(content: Text('Actualisation échouée : $err')),
         );
       }
     } finally {
@@ -69,7 +66,7 @@ class _ServersScreenState extends State<ServersScreen> {
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      'Config ${server.type.toUpperCase()} — ${server.nom}',
+                      'Config ${server.typeLabel} — ${server.nom}',
                       style: const TextStyle(
                         fontSize: 16,
                         fontWeight: FontWeight.w700,
@@ -186,6 +183,10 @@ class _ServersScreenState extends State<ServersScreen> {
     final quotaText = (quota == null || quota.quotaGo <= 0)
         ? 'Illimité'
         : '${quota.quotaGo.toStringAsFixed(0)} Go';
+    final exp = quota?.expiresAt;
+    final expText = exp != null
+        ? ' · Expire le ${DateFormat('dd/MM/yyyy').format(exp.toLocal())}'
+        : '';
 
     return GlassCard(
       margin: const EdgeInsets.only(bottom: 12),
@@ -223,15 +224,18 @@ class _ServersScreenState extends State<ServersScreen> {
                 Row(
                   children: [
                     StatusBadge(
-                      label: server.type.toUpperCase(),
+                      label: server.typeLabel,
                       showDot: false,
                     ),
                     const SizedBox(width: 8),
-                    Text(
-                      'Quota : $quotaText',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: TchiromaColors.textSecondary,
+                    Expanded(
+                      child: Text(
+                        'Quota : $quotaText$expText',
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: TchiromaColors.textSecondary,
+                        ),
                       ),
                     ),
                   ],
@@ -263,9 +267,9 @@ class _ServersScreenState extends State<ServersScreen> {
         }
 
         final dateFmt = DateFormat('dd/MM/yyyy');
-        final expiryText = session.code.expiresAt != null
-            ? dateFmt.format(session.code.expiresAt!.toLocal())
-            : 'Illimitée';
+        final expiry = session.code.effectiveExpiry;
+        final expiryText =
+            expiry != null ? dateFmt.format(expiry.toLocal()) : 'Illimitée';
 
         return Scaffold(
           body: TchiromaBackground(
@@ -308,6 +312,31 @@ class _ServersScreenState extends State<ServersScreen> {
                       backgroundColor: TchiromaColors.surfaceDark,
                     ),
                   ],
+                  if (widget.vpnEngine.accessMessage != null) ...[
+                    const SizedBox(height: 16),
+                    GlassCard(
+                      borderColor: TchiromaColors.danger,
+                      backgroundColor: const Color.fromRGBO(239, 68, 68, 0.10),
+                      child: Row(
+                        children: [
+                          const Icon(
+                            Icons.block_rounded,
+                            color: TchiromaColors.danger,
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              widget.vpnEngine.accessMessage!,
+                              style: const TextStyle(
+                                color: Color(0xFFFCA5A5),
+                                fontSize: 13,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 20),
                   GlassCard(
                     child: Column(
@@ -326,10 +355,14 @@ class _ServersScreenState extends State<ServersScreen> {
                               ),
                             ),
                             StatusBadge(
-                              label: session.isDemo ? 'Démo' : 'Actif',
-                              variant: session.isDemo
-                                  ? BadgeVariant.warning
-                                  : BadgeVariant.success,
+                              label: widget.vpnEngine.accessMessage != null
+                                  ? 'Suspendu'
+                                  : (session.isDemo ? 'Démo' : 'Actif'),
+                              variant: widget.vpnEngine.accessMessage != null
+                                  ? BadgeVariant.danger
+                                  : (session.isDemo
+                                      ? BadgeVariant.warning
+                                      : BadgeVariant.success),
                             ),
                           ],
                         ),
@@ -365,6 +398,18 @@ class _ServersScreenState extends State<ServersScreen> {
                     ),
                   ),
                   const SizedBox(height: 14),
+                  if (session.servers.isEmpty &&
+                      widget.vpnEngine.accessMessage == null)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 12),
+                      child: Text(
+                        'Aucun serveur disponible pour le moment.',
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: TchiromaColors.textSecondary,
+                        ),
+                      ),
+                    ),
                   for (final server in session.servers)
                     _serverTile(session, server),
                 ],
