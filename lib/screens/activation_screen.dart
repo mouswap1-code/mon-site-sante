@@ -1,0 +1,308 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../services/supabase_service.dart';
+import '../services/vpn_engine_service.dart';
+import '../theme/tchiroma_theme.dart';
+
+class ActivationScreen extends StatefulWidget {
+  final SupabaseService supabaseService;
+  final VpnEngineService vpnEngine;
+  final VoidCallback onActivated;
+
+  const ActivationScreen({
+    super.key,
+    required this.supabaseService,
+    required this.vpnEngine,
+    required this.onActivated,
+  });
+
+  @override
+  State<ActivationScreen> createState() => _ActivationScreenState();
+}
+
+class _ActivationScreenState extends State<ActivationScreen> {
+  final TextEditingController _codeController = TextEditingController();
+  String _deviceId = 'Chargement...';
+  bool _isLoading = false;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadDeviceId();
+  }
+
+  Future<void> _loadDeviceId() async {
+    final id = await widget.supabaseService.getOrCreateDeviceId();
+    if (mounted) {
+      setState(() => _deviceId = id);
+    }
+  }
+
+  Future<void> _submitCode([String? forcedCode]) async {
+    final codeToCheck = (forcedCode ?? _codeController.text).trim();
+    if (codeToCheck.isEmpty) {
+      setState(() {
+        _errorText = 'Saisissez votre code au format TCH-XXXXXXXXXXXX.';
+      });
+      return;
+    }
+
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _isLoading = true;
+      _errorText = null;
+    });
+
+    try {
+      final session = await widget.supabaseService.activateCode(codeToCheck);
+      widget.vpnEngine.setSession(session);
+      if (mounted) {
+        widget.onActivated();
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _errorText = e.toString();
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isLoading = false);
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _codeController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: TchiromaBackground(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 440),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Center(child: TchiromaShieldLogo(size: 82)),
+                  const SizedBox(height: 18),
+                  const Text(
+                    'TCHIROMA VPN',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 26,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 1.4,
+                      color: TchiromaColors.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'Connectez votre appareil au réseau chiffré Tchiroma via votre clé d\'activation.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 14,
+                      height: 1.45,
+                      color: TchiromaColors.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 28),
+                  GlassCard(
+                    padding: const EdgeInsets.all(22),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text(
+                              'Activation client',
+                              style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                                color: TchiromaColors.textPrimary,
+                              ),
+                            ),
+                            StatusBadge(
+                              label: 'Supabase Sync',
+                              variant: BadgeVariant.info,
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 18),
+                        const Text(
+                          'Code d\'activation',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: TchiromaColors.textSecondary,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        TextField(
+                          controller: _codeController,
+                          textCapitalization: TextCapitalization.characters,
+                          autocorrect: false,
+                          style: const TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 1.2,
+                            color: TchiromaColors.textPrimary,
+                          ),
+                          decoration: InputDecoration(
+                            hintText: 'TCH-XXXXXXXXXXXX',
+                            prefixIcon: const Icon(
+                              Icons.vpn_key_rounded,
+                              color: TchiromaColors.accentCyan,
+                            ),
+                            suffixIcon: IconButton(
+                              tooltip: 'Coller',
+                              icon: const Icon(
+                                Icons.content_paste_rounded,
+                                color: TchiromaColors.textSecondary,
+                                size: 20,
+                              ),
+                              onPressed: () async {
+                                final clip =
+                                    await Clipboard.getData('text/plain');
+                                if (clip?.text != null) {
+                                  _codeController.text =
+                                      clip!.text!.trim().toUpperCase();
+                                }
+                              },
+                            ),
+                          ),
+                          onSubmitted: (_) => _submitCode(),
+                        ),
+                        if (_errorText != null) ...[
+                          const SizedBox(height: 14),
+                          Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: const Color.fromRGBO(239, 68, 68, 0.12),
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(
+                                color: const Color.fromRGBO(239, 68, 68, 0.35),
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                const Icon(
+                                  Icons.error_outline_rounded,
+                                  color: TchiromaColors.danger,
+                                  size: 20,
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    _errorText!,
+                                    style: const TextStyle(
+                                      color: Color(0xFFFCA5A5),
+                                      fontSize: 13,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 20),
+                        GradientButton(
+                          label: 'Activer et charger les serveurs',
+                          icon: Icons.shield_outlined,
+                          isLoading: _isLoading,
+                          onPressed: _submitCode,
+                        ),
+                        const SizedBox(height: 16),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          decoration: BoxDecoration(
+                            color: TchiromaColors.glassFillStrong,
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: TchiromaColors.glassBorder,
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(
+                                Icons.smartphone_rounded,
+                                size: 17,
+                                color: TchiromaColors.textSecondary,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  'ID Appareil : $_deviceId',
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    color: TchiromaColors.textSecondary,
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              InkWell(
+                                onTap: () {
+                                  Clipboard.setData(
+                                    ClipboardData(text: _deviceId),
+                                  );
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text('ID appareil copié.'),
+                                      duration: Duration(seconds: 2),
+                                    ),
+                                  );
+                                },
+                                child: const Icon(
+                                  Icons.copy_rounded,
+                                  size: 16,
+                                  color: TchiromaColors.accentCyan,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 18),
+                  TextButton.icon(
+                    onPressed: _isLoading
+                        ? null
+                        : () {
+                            _codeController.text = SupabaseService.demoCode;
+                            _submitCode(SupabaseService.demoCode);
+                          },
+                    icon: const Icon(
+                      Icons.science_outlined,
+                      size: 18,
+                      color: TchiromaColors.accentCyan,
+                    ),
+                    label: const Text(
+                      'Tester le flux avec le code démo (${SupabaseService.demoCode})',
+                      style: TextStyle(
+                        color: TchiromaColors.textSecondary,
+                        fontSize: 13,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

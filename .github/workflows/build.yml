@@ -1,0 +1,90 @@
+name: Build APK
+on:
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: Mode de build
+        type: choice
+        default: release
+        options: [release, debug]
+      sign:
+        description: Signer avec la signature de lutilisateur
+        type: choice
+        default: 'false'
+        options: ['false', 'true']
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Generer android/ si absent
+        run: |
+          if [ ! -d android ]; then
+            NAME=$(grep -m1 '^name:' pubspec.yaml | sed 's/^name:[[:space:]]*//' | tr -d '"\r ')
+            NAME=$(echo "$NAME" | tr 'A-Z-' 'a-z_' | sed 's/[^a-z0-9_]/_/g')
+            case "$NAME" in [0-9]*|"") NAME="app_$NAME";; esac
+            flutter create --platforms=android --project-name "$NAME" .
+          fi
+      - name: Appliquer l'icone FlutterForge
+        run: |
+          if [ -d .forge/icon/res ]; then cp -r .forge/icon/res/. android/app/src/main/res/; fi
+      - run: flutter pub get
+      - name: Preparer la signature
+        if: inputs.build_mode == 'release' && inputs.sign == 'true'
+        env:
+          KS_KIND: ${{ secrets.ANDROID_SIGN_KIND }}
+          KEY_PEM: ${{ secrets.ANDROID_KEY_PEM }}
+          CERT_PEM: ${{ secrets.ANDROID_CERT_PEM }}
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KS_KEYPASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ "$KS_KIND" = "pem" ]; then
+            printf '%s' "$KEY_PEM" > "$RUNNER_TEMP/key.pem"
+            printf '%s' "$CERT_PEM" > "$RUNNER_TEMP/cert.pem"
+            openssl pkcs12 -export -inkey "$RUNNER_TEMP/key.pem" -in "$RUNNER_TEMP/cert.pem" -name "$KS_ALIAS" -out "$RUNNER_TEMP/release.jks" -passout env:KS_PASS
+            KP="$KS_PASS"
+          else
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            KP="$KS_KEYPASS"
+          fi
+          {
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_PASSWORD=$KS_PASS"
+            echo "KEY_ALIAS=$KS_ALIAS"
+            echo "KEY_PASSWORD=$KP"
+          } >> "$GITHUB_ENV"
+          python3 - <<'PY'
+          import os, re
+          g = next(p for p in ("android/app/build.gradle.kts", "android/app/build.gradle") if os.path.exists(p))
+          s = open(g).read()
+          if g.endswith(".kts"):
+              blk = 'signingConfigs {\n    create("release") {\n        storeFile = file(System.getenv("KEYSTORE_PATH"))\n        storePassword = System.getenv("KEYSTORE_PASSWORD")\n        keyAlias = System.getenv("KEY_ALIAS")\n        keyPassword = System.getenv("KEY_PASSWORD")\n    }\n}\n'
+              ref = 'signingConfig = signingConfigs.getByName("release")'
+              pat = r'signingConfig\s*=\s*signingConfigs\.getByName\("debug"\)'
+          else:
+              blk = 'signingConfigs {\n    release {\n        storeFile file(System.getenv("KEYSTORE_PATH"))\n        storePassword System.getenv("KEYSTORE_PASSWORD")\n        keyAlias System.getenv("KEY_ALIAS")\n        keyPassword System.getenv("KEY_PASSWORD")\n    }\n}\n'
+              ref = 'signingConfig signingConfigs.release'
+              pat = r'signingConfig\s+signingConfigs\.debug'
+          i = s.index("buildTypes {")
+          head, tail = s[:i], s[i:]
+          tail, n = re.subn(pat, ref, tail)
+          if n == 0:
+              tail = re.sub(r"(release\s*\{)", lambda m: m.group(1) + "\n            " + ref, tail, count=1)
+          open(g, "w").write(head + blk + tail)
+          PY
+      - name: Build APK
+        run: flutter build apk --${{ inputs.build_mode || 'release' }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ inputs.build_mode || 'release' }}
+          path: build/app/outputs/flutter-apk/app-${{ inputs.build_mode || 'release' }}.apk
