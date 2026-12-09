@@ -34,6 +34,8 @@ class VpnEngineService extends ChangeNotifier {
   String? _accessMessage;
   String? _revokedMessage;
   String? _syncError;
+  String? _crashReport;
+  bool _crashChecked = false;
 
   Timer? _statsTimer;
   Timer? _pollTimer;
@@ -46,7 +48,7 @@ class VpnEngineService extends ChangeNotifier {
   VpnLiveStats get stats => _stats;
   bool get killSwitchEnabled => _killSwitchEnabled;
   bool get usingNativeEngine => _usingNativeEngine;
-  String? get errorMessage => _errorMessage;
+  String? get errorMessage => _errorMessage ?? _crashReport;
   String get generatedConfig => _generatedConfig;
   DateTime? get lastSyncAt => _lastSyncAt;
   bool get isSyncing => _isSyncing;
@@ -93,8 +95,24 @@ class VpnEngineService extends ChangeNotifier {
       _pollTimer ??= Timer.periodic(const Duration(seconds: 45), (_) {
         syncNow();
       });
+      if (!_crashChecked) {
+        _crashChecked = true;
+        _checkLastCrash();
+      }
     }
     notifyListeners();
+  }
+
+  /// Affiche la cause du dernier arrêt anormal de l'application (s'il y en a eu).
+  Future<void> _checkLastCrash() async {
+    try {
+      final r = await _nativeChannel.invokeMethod<String>('lastCrash');
+      if (r != null && r.trim().isNotEmpty) {
+        final t = r.length > 1500 ? r.substring(0, 1500) : r;
+        _crashReport = 'Rapport du dernier arrêt (envoyez une capture) :\n$t';
+        notifyListeners();
+      }
+    } catch (_) {}
   }
 
   void selectServer(VpnServer server) {
@@ -410,6 +428,7 @@ class VpnEngineService extends ChangeNotifier {
     }
 
     _errorMessage = null;
+    _crashReport = null;
     _status = VpnTunnelStatus.connecting;
     notifyListeners();
 
