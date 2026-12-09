@@ -17,8 +17,14 @@ class TchiromaVpnService : VpnService() {
     private var socks: Socks5Server? = null
     private var xray: XrayRunner? = null
     private var hevStarted = false
-    @Volatile private var stopping = false
-    @Volatile private var worker: Thread? = null
+
+    // Numéro de la tentative en cours : une ancienne tentative s'arrête d'elle-même.
+    @Volatile private var gen = 0
+
+    override fun onCreate() {
+        super.onCreate()
+        CrashReporter.install(this)
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val cfg = intent?.getStringExtra("cfg")
@@ -27,39 +33,49 @@ class TchiromaVpnService : VpnService() {
             return START_NOT_STICKY
         }
         instance = this
-        cleanup()
-        stopping = false
+        val my = ++gen
         VpnState.reset("starting")
-        worker = Thread { run(cfg) }.also { it.isDaemon = true; it.start() }
+        Thread {
+            cleanup() // jamais sur le thread principal (accès réseau)
+            run(cfg, my)
+        }.also { it.isDaemon = true; it.start() }
         return START_NOT_STICKY
     }
 
-    private fun run(cfg: String) {
+    private fun alive(my: Int) = gen == my
+
+    private fun run(cfg: String, my: Int) {
         try {
             val j = JSONObject(cfg)
             when (j.optString("engine")) {
                 "ssh" -> {
+                    CrashReporter.step("connexion au serveur SSH")
                     val t = SshTunnel(j.getJSONObject("ssh"))
                     ssh = t
                     t.connect()
+                    if (!alive(my)) return
                     VpnState.pingMs = t.connectMs
+                    CrashReporter.step("démarrage du proxy SOCKS local")
                     val s = Socks5Server(t, SOCKS_PORT)
                     socks = s
                     s.start()
                 }
                 "xray" -> {
+                    CrashReporter.step("démarrage du moteur Xray")
                     val x = XrayRunner(this)
                     xray = x
                     x.start(j.getString("xray"))
                 }
                 else -> throw IllegalStateException("Protocole non pris en charge.")
             }
-            if (stopping) return
+            if (!alive(my)) return
             establishTun()
+            if (!alive(my)) return
             VpnState.phase = "running"
-            monitor()
+            CrashReporter.step("tunnel actif (trafic en cours)")
+            monitor(my)
         } catch (e: Throwable) {
-            if (!stopping) fail(describe(e))
+            if (alive(my)) fail(describe(e), my)
         }
     }
 
@@ -73,10 +89,13 @@ class TchiromaVpnService : VpnService() {
             m = "Connexion refusée par le serveur."
         else if (m.contains("Unable to resolve", true) || m.contains("UnknownHost", true))
             m = "Nom de domaine introuvable (vérifiez l'adresse du serveur)."
+        else if (e is UnsatisfiedLinkError)
+            m = "Module tun2socks absent ou invalide dans l'APK ($m)."
         return m
     }
 
     private fun establishTun() {
+        CrashReporter.step("création de l'interface VPN")
         val b = Builder()
             .setSession("Tchiroma VPN")
             .setMtu(1500)
@@ -89,51 +108,60 @@ class TchiromaVpnService : VpnService() {
         val pfd = b.establish() ?: throw IllegalStateException("Permission VPN refusée par Android.")
         tun = pfd
 
+        val log = CrashReporter.hevLog() ?: File(filesDir, "hev.log")
+        try { log.delete() } catch (_: Throwable) {}
         val conf = File(filesDir, "hev.yml")
         conf.writeText(
-            """
-            tunnel:
-              mtu: 1500
-              ipv4: 198.18.0.1
-            socks5:
-              port: $SOCKS_PORT
-              address: 127.0.0.1
-              udp: 'udp'
-            misc:
-              task-stack-size: 81920
-              log-level: warn
-            """.trimIndent() + "\n"
+            "tunnel:\n" +
+            "  mtu: 1500\n" +
+            "  ipv4: 198.18.0.1\n" +
+            "socks5:\n" +
+            "  port: $SOCKS_PORT\n" +
+            "  address: 127.0.0.1\n" +
+            "  udp: 'udp'\n" +
+            "misc:\n" +
+            "  task-stack-size: 81920\n" +
+            "  log-file: ${log.absolutePath}\n" +
+            "  log-level: warn\n"
         )
+        CrashReporter.step("démarrage tun2socks (hev)")
         TProxyService.TProxyStartService(conf.absolutePath, pfd.fd)
         hevStarted = true
     }
 
-    private fun monitor() {
-        while (!stopping) {
+    private fun monitor(my: Int) {
+        while (alive(my)) {
             try { Thread.sleep(1000) } catch (_: InterruptedException) { return }
+            if (!alive(my)) return
             val st = try { TProxyService.TProxyGetStats() } catch (_: Throwable) { null }
             if (st != null && st.size >= 4) {
                 VpnState.tx = st[1]
                 VpnState.rx = st[3]
             }
-            if (ssh != null && ssh?.isAlive == false) { fail("Connexion SSH perdue."); return }
-            if (xray != null && xray?.isRunning == false) { fail("Le moteur Xray s'est arrêté."); return }
+            if (ssh != null && ssh?.isAlive == false) { fail("Connexion SSH perdue.", my); return }
+            if (xray != null && xray?.isRunning == false) { fail("Le moteur Xray s'est arrêté.", my); return }
         }
     }
 
-    private fun fail(msg: String) {
+    private fun fail(msg: String, my: Int) {
+        if (!alive(my)) return
+        gen++
         VpnState.error = msg
         VpnState.phase = "error"
-        stopping = true
         cleanup()
+        CrashReporter.clearStep()
         stopSelf()
     }
 
+    /** Arrêt demandé par l'utilisateur (peut être appelé depuis le thread principal). */
     fun stopTunnel() {
-        stopping = true
-        cleanup()
+        gen++
         VpnState.phase = "idle"
-        stopSelf()
+        Thread {
+            cleanup()
+            CrashReporter.clearStep()
+            stopSelf()
+        }.start()
     }
 
     @Synchronized
@@ -158,8 +186,6 @@ class TchiromaVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        stopping = true
-        cleanup()
         if (instance === this) instance = null
         super.onDestroy()
     }
