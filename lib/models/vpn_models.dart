@@ -144,6 +144,8 @@ class ServerConfigQuota {
         'quota_go': quotaGo,
         'expires_at': expiresAt?.toIso8601String(),
       };
+
+  bool get isExpired => expiresAt != null && DateTime.now().isAfter(expiresAt!);
 }
 
 class ActivationCode {
@@ -216,9 +218,24 @@ class ActivationCode {
     return configs.isNotEmpty ? configs.first : null;
   }
 
+  /// Date d'expiration globale : celle du code, sinon la plus lointaine des
+  /// expirations par serveur (le panel enregistre la durée par serveur).
+  DateTime? get effectiveExpiry {
+    if (expiresAt != null) return expiresAt;
+    if (configs.isEmpty) return null;
+    DateTime? latest;
+    for (final cfg in configs) {
+      final e = cfg.expiresAt;
+      if (e == null) return null; // un serveur sans limite => pas d'expiration globale
+      if (latest == null || e.isAfter(latest)) latest = e;
+    }
+    return latest;
+  }
+
   bool get isExpired {
-    if (expiresAt == null) return false;
-    return DateTime.now().isAfter(expiresAt!);
+    final e = effectiveExpiry;
+    if (e == null) return false;
+    return DateTime.now().isAfter(e);
   }
 }
 
@@ -266,6 +283,78 @@ class VpnServer {
         'data': data,
       };
 
+  String _str(String key, [String fallback = '']) {
+    final v = data[key];
+    if (v == null) return fallback;
+    final t = v.toString().trim();
+    return t.isEmpty ? fallback : t;
+  }
+
+  /// Protocole normalisé. Le panel enregistre D, H, S, P, L, U, V, Y, WS, RT.
+  String get protocol {
+    final t = type.trim().toUpperCase();
+    switch (t) {
+      case 'D':
+        return 'ssh';
+      case 'H':
+        return 'ssh_proxy';
+      case 'S':
+        return 'ssh_ssl';
+      case 'P':
+        return 'ssh_ssl_payload';
+      case 'L':
+        return 'slowdns';
+      case 'U':
+        return 'udp';
+      case 'V':
+        return 'v2ray';
+      case 'Y':
+        return 'hysteria';
+      case 'WS':
+        return 'websocket';
+      case 'RT':
+        return 'request';
+    }
+    if (t.contains('V2RAY') ||
+        t.contains('XRAY') ||
+        t.contains('VLESS') ||
+        t.contains('VMESS')) {
+      return 'v2ray';
+    }
+    if (t.contains('SLOWDNS')) return 'slowdns';
+    if (t.contains('HYSTERIA')) return 'hysteria';
+    if (t.contains('UDP')) return 'udp';
+    if (t.contains('WEBSOCKET') || t.contains('WS')) return 'websocket';
+    if (t.contains('SSL')) return 'ssh_ssl';
+    return 'ssh';
+  }
+
+  String get typeLabel {
+    switch (protocol) {
+      case 'ssh':
+        return 'SSH';
+      case 'ssh_proxy':
+        return 'SSH + Proxy';
+      case 'ssh_ssl':
+        return 'SSH + SSL';
+      case 'ssh_ssl_payload':
+        return 'SSH + SSL + Payload';
+      case 'slowdns':
+        return 'SlowDNS';
+      case 'udp':
+        return 'UDP';
+      case 'v2ray':
+        return 'V2Ray';
+      case 'hysteria':
+        return 'Hysteria';
+      case 'websocket':
+        return 'WebSocket';
+      case 'request':
+        return 'HTTP Request';
+    }
+    return type.toUpperCase();
+  }
+
   String get flag {
     final f = (data['Flag'] ??
             data['flag'] ??
@@ -287,45 +376,75 @@ class VpnServer {
     return f;
   }
 
-  String get serverIp =>
-      (data['ServerIP'] ?? data['host'] ?? '0.0.0.0').toString();
+  String get serverIp => _str('ServerIP', _str('host', '0.0.0.0'));
+  String get serverPort => _str('ServerPort', _str('port', '443'));
+  String get sslPort => _str('SSLPort', '443');
+  String get sni => _str('SNI', _str('sni'));
+  String get serverUser => _str('ServerUser');
+  String get serverPass => _str('ServerPass');
+  String get payload => _str('Payload');
+  String get proxyIp => _str('ProxyIP');
+  String get proxyPort => _str('ProxyPort');
+  String get slowDns => _str('SlowDns');
+  String get slowChave => _str('SlowChave');
+  String get nameServer => _str('NameServer', slowDns);
+  String get v2rayJson => _str('v2rayJson');
+  String get wsHost => _str('wsHost');
+  String get wsPort => _str('wsPort', '80');
+  String get wsPath => _str('wsPath', '/');
+  String get wsBackend => _str('wsBackend');
+  String get wsExtraHeaders => _str('wsExtraHeaders');
+  String get wsPayload => _str('wsPayload');
+  String get rtHost => _str('rtHost');
+  String get rtPort => _str('rtPort', '80');
+  String get rtPayload => _str('rtPayload');
+  String get udpServer => _str('udpserver');
+  String get udpAuth => _str('udpauth');
+  String get udpObfs => _str('udpobfs');
+  String get udpBuffer => _str('udpbuffer');
+  String get udpDown => _str('udpdown');
+  String get udpUp => _str('udpup');
+  String get hysteriaServer => _str('hysteriaServer');
+  String get hysteriaAuth => _str('hysteriaAuth');
+  String get hysteriaSni => _str('hysteriaSNI', sni);
+  String get hysteriaReceiveWindow => _str('hysteriaReceiveWindow');
 
-  String get serverPort {
-    final p = (data['ServerPort'] ?? data['port'] ?? '').toString().trim();
-    return p.isEmpty ? '443' : p;
+  String _v2rayEndpoint() {
+    if (v2rayJson.isEmpty) return '$serverIp:$serverPort';
+    try {
+      final decoded = jsonDecode(v2rayJson);
+      final outbounds = decoded['outbounds'] as List;
+      for (final ob in outbounds) {
+        final vnext = ob['settings']?['vnext'];
+        if (vnext is List && vnext.isNotEmpty) {
+          return '${vnext.first['address']}:${vnext.first['port']}';
+        }
+        final servers = ob['settings']?['servers'];
+        if (servers is List && servers.isNotEmpty) {
+          return '${servers.first['address']}:${servers.first['port']}';
+        }
+      }
+    } catch (_) {}
+    return 'Config JSON';
   }
-
-  String get sslPort => (data['SSLPort'] ?? '443').toString();
-
-  String get sni => (data['SNI'] ?? data['sni'] ?? '').toString();
-
-  String get serverUser => (data['ServerUser'] ?? '').toString();
-
-  String get serverPass => (data['ServerPass'] ?? '').toString();
-
-  String get payload => (data['Payload'] ?? '').toString();
-
-  String get slowDns => (data['SlowDns'] ?? '').toString();
-
-  String get v2rayJson => (data['v2rayJson'] ?? '').toString();
-
-  String get wsHost => (data['wsHost'] ?? '').toString();
-
-  String get wsPort {
-    final p = (data['wsPort'] ?? '').toString().trim();
-    return p.isEmpty ? '80' : p;
-  }
-
-  String get wsPath => (data['wsPath'] ?? '/').toString();
 
   String get endpointSummary {
-    final t = type.toUpperCase();
-    if (t.contains('WS') || t.contains('WEBSOCKET')) {
-      final host = wsHost.isNotEmpty ? wsHost : serverIp;
-      return '$host:$wsPort';
-    }
-    if (t.contains('SSL')) {
-      return '$serverIp:$sslPort';
+    switch (protocol) {
+      case 'websocket':
+        return '${wsHost.isNotEmpty ? wsHost : serverIp}:$wsPort';
+      case 'request':
+        return '${rtHost.isNotEmpty ? rtHost : serverIp}:$rtPort';
+      case 'ssh_ssl':
+      case 'ssh_ssl_payload':
+        return '$serverIp:$sslPort';
+      case 'hysteria':
+        return hysteriaServer.isNotEmpty
+            ? hysteriaServer
+            : '$serverIp:$serverPort';
+      case 'udp':
+        return udpServer.isNotEmpty ? udpServer : '$serverIp:$serverPort';
+      case 'v2ray':
+        return _v2rayEndpoint();
     }
     return '$serverIp:$serverPort';
   }
@@ -461,5 +580,85 @@ class VpnLiveStats {
       return '${(kbps / 1024).toStringAsFixed(2)} Mo/s';
     }
     return '${kbps.toStringAsFixed(0)} Ko/s';
+  }
+}
+
+enum SyncStatus {
+  ok,
+  notFound,
+  usedElsewhere,
+  blocked,
+  disabled,
+  expired,
+  quota,
+  noServer,
+  deleted,
+  unbound,
+  unknown,
+}
+
+SyncStatus syncStatusFromString(String raw) {
+  switch (raw) {
+    case 'ok':
+      return SyncStatus.ok;
+    case 'not_found':
+      return SyncStatus.notFound;
+    case 'used_elsewhere':
+      return SyncStatus.usedElsewhere;
+    case 'blocked':
+      return SyncStatus.blocked;
+    case 'disabled':
+      return SyncStatus.disabled;
+    case 'expired':
+      return SyncStatus.expired;
+    case 'quota':
+      return SyncStatus.quota;
+    case 'no_server':
+      return SyncStatus.noServer;
+    case 'deleted':
+      return SyncStatus.deleted;
+    case 'unbound':
+      return SyncStatus.unbound;
+  }
+  return SyncStatus.unknown;
+}
+
+class SyncResult {
+  final SyncStatus status;
+  final ClientSession? session;
+
+  const SyncResult(this.status, [this.session]);
+
+  bool get isOk => status == SyncStatus.ok;
+
+  /// L'accès a été retiré : l'appli doit revenir à l'écran d'activation.
+  bool get isRevoked =>
+      status == SyncStatus.deleted || status == SyncStatus.unbound;
+
+  String get message {
+    switch (status) {
+      case SyncStatus.ok:
+        return '';
+      case SyncStatus.notFound:
+        return 'Code d\'activation introuvable.';
+      case SyncStatus.usedElsewhere:
+        return 'Ce code est déjà activé sur un autre appareil.';
+      case SyncStatus.blocked:
+        return 'Appareil bloqué par l\'administrateur.';
+      case SyncStatus.disabled:
+        return 'Ce code a été désactivé par l\'administrateur.';
+      case SyncStatus.expired:
+        return 'Votre abonnement est expiré.';
+      case SyncStatus.quota:
+        return 'Quota de données épuisé.';
+      case SyncStatus.noServer:
+        return 'Aucun serveur VPN n\'est associé à ce code.';
+      case SyncStatus.deleted:
+        return 'Ce code ou cet appareil a été supprimé par l\'administrateur.';
+      case SyncStatus.unbound:
+        return 'Ce code a été réinitialisé ou activé sur un autre appareil.';
+      case SyncStatus.unknown:
+        return 'Réponse inattendue du serveur.';
+    }
   }
 }
