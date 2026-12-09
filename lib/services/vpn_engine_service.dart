@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -14,7 +13,9 @@ class VpnEngineService extends ChangeNotifier {
   );
 
   final SupabaseService _supabaseService;
-  final Random _random = Random();
+  int _lastTx = 0;
+  int _lastRx = 0;
+  bool _polling = false;
 
   ClientSession? _session;
   VpnServer? _selectedServer;
@@ -434,32 +435,38 @@ class VpnEngineService extends ChangeNotifier {
 
       _generatedConfig = generateServerConfig(server);
 
-      // Tentative d'appel au module VPN natif (Android VpnService)
-      bool nativeStarted = false;
-      try {
-        final result = await _nativeChannel.invokeMethod<bool>('startVpn', {
-          'serverId': server.id,
-          'serverName': server.nom,
-          'type': server.type,
-          'config': _generatedConfig,
-          'killSwitch': _killSwitchEnabled,
-        });
-        nativeStarted = result == true;
-      } on MissingPluginException {
-        nativeStarted = false;
-      } catch (_) {
-        nativeStarted = false;
+      final native = _nativeConfig(server);
+      if (native == null) {
+        _status = VpnTunnelStatus.error;
+        _errorMessage =
+            'Le protocole ${server.typeLabel} n\'est pas encore disponible dans cette version.';
+        notifyListeners();
+        return;
       }
 
-      _usingNativeEngine = nativeStarted;
-      await Future<void>.delayed(const Duration(milliseconds: 850));
+      try {
+        await _nativeChannel.invokeMethod<bool>('startVpn', {
+          'serverName': server.nom,
+          'cfg': jsonEncode(native),
+        });
+      } on PlatformException catch (e) {
+        _status = VpnTunnelStatus.error;
+        _errorMessage = e.message ?? 'Connexion impossible.';
+        notifyListeners();
+        return;
+      } on MissingPluginException {
+        _status = VpnTunnelStatus.error;
+        _errorMessage =
+            'Moteur VPN natif absent : installez l\'APK construit par GitHub Actions.';
+        notifyListeners();
+        return;
+      }
 
+      _usingNativeEngine = true;
+      _lastTx = 0;
+      _lastRx = 0;
       _status = VpnTunnelStatus.connected;
-      _stats = const VpnLiveStats(
-        pingMs: 38,
-        downloadKbps: 1420,
-        uploadKbps: 310,
-      );
+      _stats = const VpnLiveStats();
       _startTimers();
       await syncNow();
       notifyListeners();
@@ -473,44 +480,135 @@ class VpnEngineService extends ChangeNotifier {
   void _startTimers() {
     _statsTimer?.cancel();
 
-    _statsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (_status != VpnTunnelStatus.connected) return;
+    _statsTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
+      if (_status != VpnTunnelStatus.connected || _polling) return;
+      _polling = true;
+      try {
+        final m = await _nativeChannel
+            .invokeMapMethod<String, dynamic>('getStats');
+        if (m == null || _status != VpnTunnelStatus.connected) return;
 
-      final downKbps = 650 + _random.nextDouble() * 3400;
-      final upKbps = 120 + _random.nextDouble() * 820;
-      final ping = 26 + _random.nextInt(42);
-      final deltaBytes = ((downKbps + upKbps) * 1024 / 8).round();
-
-      _stats = VpnLiveStats(
-        pingMs: ping,
-        downloadKbps: downKbps,
-        uploadKbps: upKbps,
-        sessionBytes: _stats.sessionBytes + deltaBytes,
-        duration: _stats.duration + const Duration(seconds: 1),
-      );
-
-      final currentSession = _session;
-      if (currentSession != null) {
-        final addedGb = deltaBytes / (1024 * 1024 * 1024);
-        _pendingGb += addedGb;
-        final nextGb = currentSession.device.dataUsedGb + addedGb;
-        _session = currentSession.copyWith(
-          device: currentSession.device.copyWith(dataUsedGb: nextGb),
-        );
-
-        final quota = _selectedServer != null
-            ? currentSession.code.quotaForServer(_selectedServer!.id)
-            : null;
-        if (quota != null && quota.quotaGo > 0 && nextGb >= quota.quotaGo) {
-          _handleForcedTermination(
-            'Quota data atteint (${quota.quotaGo.toStringAsFixed(1)} Go). Tunnel fermé.',
+        if (m['phase'] != 'running') {
+          await _handleForcedTermination(
+            (m['error'] as String?) ?? 'Tunnel VPN interrompu.',
           );
           return;
         }
-      }
 
-      notifyListeners();
+        final tx = (m['tx'] as num?)?.toInt() ?? 0;
+        final rx = (m['rx'] as num?)?.toInt() ?? 0;
+        final dTx = tx >= _lastTx ? tx - _lastTx : 0;
+        final dRx = rx >= _lastRx ? rx - _lastRx : 0;
+        _lastTx = tx;
+        _lastRx = rx;
+
+        _stats = VpnLiveStats(
+          pingMs: (m['pingMs'] as num?)?.toInt() ?? 0,
+          downloadKbps: dRx * 8 / 1000,
+          uploadKbps: dTx * 8 / 1000,
+          sessionBytes: tx + rx,
+          duration: _stats.duration + const Duration(seconds: 1),
+        );
+
+        final currentSession = _session;
+        if (currentSession != null) {
+          final addedGb = (dTx + dRx) / (1024 * 1024 * 1024);
+          _pendingGb += addedGb;
+          final nextGb = currentSession.device.dataUsedGb + addedGb;
+          _session = currentSession.copyWith(
+            device: currentSession.device.copyWith(dataUsedGb: nextGb),
+          );
+
+          final quota = _selectedServer != null
+              ? currentSession.code.quotaForServer(_selectedServer!.id)
+              : null;
+          if (quota != null && quota.quotaGo > 0 && nextGb >= quota.quotaGo) {
+            await _handleForcedTermination(
+              'Quota data atteint (${quota.quotaGo.toStringAsFixed(1)} Go). Tunnel fermé.',
+            );
+            return;
+          }
+        }
+        notifyListeners();
+      } catch (_) {
+        // appel natif indisponible : on réessaie au prochain tick
+      } finally {
+        _polling = false;
+      }
     });
+  }
+
+  int _port(String v, int def) => int.tryParse(v.trim()) ?? def;
+
+  /// Configuration envoyée au moteur natif, ou null si le protocole
+  /// n'est pas encore pris en charge.
+  Map<String, dynamic>? _nativeConfig(VpnServer s) {
+    final p = s.protocol;
+
+    if (p == 'v2ray') {
+      return {'engine': 'xray', 'xray': _v2rayConfig(s)};
+    }
+
+    String connectHost = s.serverIp;
+    int connectPort = _port(s.serverPort, 22);
+    bool tls = false;
+    String sni = s.sni;
+    String payload = '';
+    String payloadHost = s.serverIp;
+
+    switch (p) {
+      case 'ssh':
+        break;
+      case 'ssh_ssl':
+        connectPort = _port(s.sslPort, 443);
+        tls = true;
+        break;
+      case 'ssh_ssl_payload':
+        connectPort = _port(s.sslPort, 443);
+        tls = true;
+        payload = s.payload;
+        break;
+      case 'websocket':
+        connectHost = s.wsHost.isNotEmpty ? s.wsHost : s.serverIp;
+        connectPort = _port(s.wsPort, 80);
+        tls = connectPort == 443;
+        payloadHost = connectHost;
+        payload = s.wsPayload.isNotEmpty ? s.wsPayload : s.payload;
+        if (payload.isEmpty) {
+          final path = s.wsPath.isNotEmpty ? s.wsPath : '/';
+          payload = 'GET $path HTTP/1.1[crlf]Host: [host][crlf]'
+              'Upgrade: websocket[crlf]Connection: Upgrade[crlf]'
+              '${s.wsExtraHeaders.isNotEmpty ? '${s.wsExtraHeaders}[crlf]' : ''}'
+              '[crlf]';
+        }
+        break;
+      case 'request':
+        connectHost = s.rtHost.isNotEmpty ? s.rtHost : s.serverIp;
+        connectPort = _port(s.rtPort, 80);
+        tls = connectPort == 443;
+        payloadHost = connectHost;
+        payload = s.rtPayload.isNotEmpty ? s.rtPayload : s.payload;
+        break;
+      default:
+        return null; // ssh_proxy, slowdns, udp, hysteria : à venir
+    }
+
+    if (tls && sni.isEmpty) sni = connectHost;
+
+    return {
+      'engine': 'ssh',
+      'ssh': {
+        'connectHost': connectHost,
+        'connectPort': connectPort,
+        'tls': tls,
+        'sni': tls ? sni : '',
+        'payload': payload,
+        'host': payloadHost,
+        'port': _port(s.serverPort, 22),
+        'user': s.serverUser,
+        'pass': s.serverPass,
+      },
+    };
   }
 
   Future<void> disconnect() async {
