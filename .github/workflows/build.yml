@@ -36,6 +36,12 @@ jobs:
       - name: Appliquer l'icone FlutterForge
         run: |
           if [ -d .forge/icon/res ]; then cp -r .forge/icon/res/. android/app/src/main/res/; fi
+      - name: Autoriser Internet (release)
+        run: |
+          M=android/app/src/main/AndroidManifest.xml
+          if ! grep -q 'android.permission.INTERNET' "$M"; then
+            sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <application#' "$M"
+          fi
       - run: flutter pub get
       - name: Preparer la signature
         if: inputs.build_mode == 'release' && inputs.sign == 'true'
