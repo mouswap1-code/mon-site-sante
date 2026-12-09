@@ -1,0 +1,176 @@
+package com.tchiroma.vpn
+
+import com.jcraft.jsch.ChannelDirectTCPIP
+import java.io.DataInputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+
+/**
+ * Serveur SOCKS5 local (127.0.0.1) : chaque CONNECT devient un canal SSH direct-tcpip.
+ * UDP : seul le DNS (port 53) est relayé (en DNS-over-TCP via SSH).
+ */
+class Socks5Server(private val ssh: SshTunnel, private val port: Int) {
+    private var server: ServerSocket? = null
+    private val pool = Executors.newCachedThreadPool()
+    private val loopback: InetAddress = InetAddress.getByName("127.0.0.1")
+    @Volatile private var running = false
+
+    fun start() {
+        server = ServerSocket(port, 256, loopback)
+        running = true
+        thread(isDaemon = true, name = "socks-accept") {
+            while (running) {
+                val s = try { server?.accept() } catch (_: Throwable) { null } ?: break
+                pool.execute { handle(s) }
+            }
+        }
+    }
+
+    fun stop() {
+        running = false
+        try { server?.close() } catch (_: Throwable) {}
+        pool.shutdownNow()
+    }
+
+    private fun readAddr(i: DataInputStream): Pair<String, Int> {
+        val host = when (i.readUnsignedByte()) {
+            1 -> { val b = ByteArray(4); i.readFully(b); InetAddress.getByAddress(b).hostAddress!! }
+            3 -> { val n = i.readUnsignedByte(); val b = ByteArray(n); i.readFully(b); String(b) }
+            4 -> { val b = ByteArray(16); i.readFully(b); InetAddress.getByAddress(b).hostAddress!! }
+            else -> throw IllegalStateException("atyp")
+        }
+        return Pair(host, i.readUnsignedShort())
+    }
+
+    private fun reply(o: OutputStream, code: Int, p: Int = 0) {
+        o.write(byteArrayOf(5, code.toByte(), 0, 1, 127, 0, 0, 1, (p shr 8).toByte(), (p and 0xff).toByte()))
+        o.flush()
+    }
+
+    private fun handle(c: Socket) {
+        try {
+            c.tcpNoDelay = true
+            val i = DataInputStream(c.getInputStream())
+            val o = c.getOutputStream()
+            if (i.readUnsignedByte() != 5) return
+            val n = i.readUnsignedByte()
+            i.readFully(ByteArray(n))
+            o.write(byteArrayOf(5, 0)); o.flush()
+            i.readUnsignedByte()
+            val cmd = i.readUnsignedByte()
+            i.readUnsignedByte()
+            val (host, p) = readAddr(i)
+            when (cmd) {
+                1 -> doConnect(c, i, o, host, p)
+                3 -> doUdp(c, i, o)
+                else -> reply(o, 7)
+            }
+        } catch (_: Throwable) {
+        } finally {
+            try { c.close() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun doConnect(c: Socket, i: InputStream, o: OutputStream, host: String, p: Int) {
+        val ch = ssh.session.openChannel("direct-tcpip") as ChannelDirectTCPIP
+        ch.setHost(host)
+        ch.setPort(p)
+        val cin = ch.inputStream
+        val cout = ch.outputStream
+        try {
+            ch.connect(15000)
+        } catch (e: Throwable) {
+            reply(o, 5); return
+        }
+        reply(o, 0)
+        pool.execute {
+            try { copy(i, cout) } catch (_: Throwable) {}
+            try { cout.close() } catch (_: Throwable) {}
+        }
+        try { copy(cin, o) } catch (_: Throwable) {}
+        try { ch.disconnect() } catch (_: Throwable) {}
+    }
+
+    private fun copy(a: InputStream, b: OutputStream) {
+        val buf = ByteArray(32768)
+        while (true) {
+            val n = a.read(buf)
+            if (n < 0) break
+            b.write(buf, 0, n)
+            b.flush()
+        }
+    }
+
+    private fun doUdp(c: Socket, i: InputStream, o: OutputStream) {
+        val ds = DatagramSocket(0, loopback)
+        reply(o, 0, ds.localPort)
+        thread(isDaemon = true, name = "socks-udp") {
+            val buf = ByteArray(4096)
+            while (true) {
+                val pk = DatagramPacket(buf, buf.size)
+                try { ds.receive(pk) } catch (_: Throwable) { break }
+                try { onDatagram(ds, pk) } catch (_: Throwable) {}
+            }
+        }
+        try { while (i.read() >= 0) { /* attend la fermeture */ } } catch (_: Throwable) {}
+        ds.close()
+    }
+
+    private fun onDatagram(ds: DatagramSocket, pk: DatagramPacket) {
+        val d = pk.data
+        val len = pk.length
+        if (len < 10 || d[2].toInt() != 0) return
+        val off: Int
+        val host: String
+        when (d[3].toInt()) {
+            1 -> { host = InetAddress.getByAddress(d.copyOfRange(4, 8)).hostAddress!!; off = 8 }
+            3 -> { val n = d[4].toInt() and 0xff; host = String(d, 5, n); off = 5 + n }
+            else -> return // IPv6 ignoré
+        }
+        val dport = ((d[off].toInt() and 0xff) shl 8) or (d[off + 1].toInt() and 0xff)
+        if (dport != 53) return // seul le DNS est relayé en mode SSH
+        val dataOff = off + 2
+        val query = d.copyOfRange(dataOff, len)
+        val header = d.copyOfRange(0, dataOff)
+        val cAddr = pk.address
+        val cPort = pk.port
+        pool.execute {
+            val ans = try { dnsOverTcp(host, query) } catch (_: Throwable) { null } ?: return@execute
+            val out = header + ans
+            try { ds.send(DatagramPacket(out, out.size, cAddr, cPort)) } catch (_: Throwable) {}
+        }
+    }
+
+    private fun dnsOverTcp(host: String, q: ByteArray): ByteArray? {
+        val ch = ssh.session.openChannel("direct-tcpip") as ChannelDirectTCPIP
+        ch.setHost(host)
+        ch.setPort(53)
+        val cin = ch.inputStream
+        val cout = ch.outputStream
+        ch.connect(5000)
+        val f = pool.submit<ByteArray?> {
+            cout.write(byteArrayOf((q.size shr 8).toByte(), (q.size and 0xff).toByte()) + q)
+            cout.flush()
+            val din = DataInputStream(cin)
+            val n = din.readUnsignedShort()
+            val b = ByteArray(n)
+            din.readFully(b)
+            b
+        }
+        return try {
+            f.get(6, TimeUnit.SECONDS)
+        } catch (_: Throwable) {
+            f.cancel(true); null
+        } finally {
+            try { ch.disconnect() } catch (_: Throwable) {}
+        }
+    }
+}

@@ -1,0 +1,166 @@
+package com.tchiroma.vpn
+
+import android.content.Intent
+import android.net.VpnService
+import android.os.ParcelFileDescriptor
+import org.json.JSONObject
+import java.io.File
+
+class TchiromaVpnService : VpnService() {
+    companion object {
+        @Volatile var instance: TchiromaVpnService? = null
+        const val SOCKS_PORT = 10808
+    }
+
+    private var tun: ParcelFileDescriptor? = null
+    private var ssh: SshTunnel? = null
+    private var socks: Socks5Server? = null
+    private var xray: XrayRunner? = null
+    private var hevStarted = false
+    @Volatile private var stopping = false
+    @Volatile private var worker: Thread? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val cfg = intent?.getStringExtra("cfg")
+        if (cfg == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        instance = this
+        cleanup()
+        stopping = false
+        VpnState.reset("starting")
+        worker = Thread { run(cfg) }.also { it.isDaemon = true; it.start() }
+        return START_NOT_STICKY
+    }
+
+    private fun run(cfg: String) {
+        try {
+            val j = JSONObject(cfg)
+            when (j.optString("engine")) {
+                "ssh" -> {
+                    val t = SshTunnel(j.getJSONObject("ssh"))
+                    ssh = t
+                    t.connect()
+                    VpnState.pingMs = t.connectMs
+                    val s = Socks5Server(t, SOCKS_PORT)
+                    socks = s
+                    s.start()
+                }
+                "xray" -> {
+                    val x = XrayRunner(this)
+                    xray = x
+                    x.start(j.getString("xray"))
+                }
+                else -> throw IllegalStateException("Protocole non pris en charge.")
+            }
+            if (stopping) return
+            establishTun()
+            VpnState.phase = "running"
+            monitor()
+        } catch (e: Throwable) {
+            if (!stopping) fail(describe(e))
+        }
+    }
+
+    private fun describe(e: Throwable): String {
+        var m = e.message ?: e.javaClass.simpleName
+        if (m.contains("Auth fail", true) || m.contains("auth cancel", true))
+            m = "Identifiants SSH refusés (utilisateur / mot de passe)."
+        else if (m.contains("timeout", true) || m.contains("timed out", true))
+            m = "Délai dépassé : le serveur ne répond pas ($m)."
+        else if (m.contains("Connection refused", true))
+            m = "Connexion refusée par le serveur."
+        else if (m.contains("Unable to resolve", true) || m.contains("UnknownHost", true))
+            m = "Nom de domaine introuvable (vérifiez l'adresse du serveur)."
+        return m
+    }
+
+    private fun establishTun() {
+        val b = Builder()
+            .setSession("Tchiroma VPN")
+            .setMtu(1500)
+            .addAddress("198.18.0.1", 32)
+            .addRoute("0.0.0.0", 0)
+            .addDnsServer("8.8.8.8")
+            .addDnsServer("1.1.1.1")
+        // Les connexions de l'appli elle-même (SSH / Xray) ne passent pas dans le tunnel.
+        b.addDisallowedApplication(packageName)
+        val pfd = b.establish() ?: throw IllegalStateException("Permission VPN refusée par Android.")
+        tun = pfd
+
+        val conf = File(filesDir, "hev.yml")
+        conf.writeText(
+            """
+            tunnel:
+              mtu: 1500
+              ipv4: 198.18.0.1
+            socks5:
+              port: $SOCKS_PORT
+              address: 127.0.0.1
+              udp: 'udp'
+            misc:
+              task-stack-size: 81920
+              log-level: warn
+            """.trimIndent() + "\n"
+        )
+        TProxyService.TProxyStartService(conf.absolutePath, pfd.fd)
+        hevStarted = true
+    }
+
+    private fun monitor() {
+        while (!stopping) {
+            try { Thread.sleep(1000) } catch (_: InterruptedException) { return }
+            val st = try { TProxyService.TProxyGetStats() } catch (_: Throwable) { null }
+            if (st != null && st.size >= 4) {
+                VpnState.tx = st[1]
+                VpnState.rx = st[3]
+            }
+            if (ssh != null && ssh?.isAlive == false) { fail("Connexion SSH perdue."); return }
+            if (xray != null && xray?.isRunning == false) { fail("Le moteur Xray s'est arrêté."); return }
+        }
+    }
+
+    private fun fail(msg: String) {
+        VpnState.error = msg
+        VpnState.phase = "error"
+        stopping = true
+        cleanup()
+        stopSelf()
+    }
+
+    fun stopTunnel() {
+        stopping = true
+        cleanup()
+        VpnState.phase = "idle"
+        stopSelf()
+    }
+
+    @Synchronized
+    private fun cleanup() {
+        if (hevStarted) {
+            try { TProxyService.TProxyStopService() } catch (_: Throwable) {}
+            hevStarted = false
+        }
+        try { tun?.close() } catch (_: Throwable) {}
+        tun = null
+        try { socks?.stop() } catch (_: Throwable) {}
+        socks = null
+        try { ssh?.close() } catch (_: Throwable) {}
+        ssh = null
+        try { xray?.stop() } catch (_: Throwable) {}
+        xray = null
+    }
+
+    override fun onRevoke() {
+        stopTunnel()
+        super.onRevoke()
+    }
+
+    override fun onDestroy() {
+        stopping = true
+        cleanup()
+        if (instance === this) instance = null
+        super.onDestroy()
+    }
+}
