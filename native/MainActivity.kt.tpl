@@ -6,6 +6,7 @@ import android.net.VpnService
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import com.tchiroma.vpn.CrashReporter
 import com.tchiroma.vpn.TchiromaVpnService
 import com.tchiroma.vpn.VpnState
 
@@ -16,6 +17,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        CrashReporter.install(this)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.tchiroma.vpn/engine")
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -39,6 +41,7 @@ class MainActivity : FlutterActivity() {
                         result.success(true)
                     }
                     "getStats" -> result.success(VpnState.snapshot())
+                    "lastCrash" -> result.success(CrashReporter.takeReport())
                     else -> result.notImplemented()
                 }
             }
