@@ -29,7 +29,11 @@ class Socks5Server(private val ssh: SshTunnel, private val port: Int) {
         thread(isDaemon = true, name = "socks-accept") {
             while (running) {
                 val s = try { server?.accept() } catch (_: Throwable) { null } ?: break
-                pool.execute { handle(s) }
+                try {
+                    pool.execute { handle(s) }
+                } catch (_: Throwable) {
+                    try { s.close() } catch (_: Throwable) {}
+                }
             }
         }
     }
@@ -91,6 +95,7 @@ class Socks5Server(private val ssh: SshTunnel, private val port: Int) {
             reply(o, 5); return
         }
         reply(o, 0)
+        if (pool.isShutdown) { try { ch.disconnect() } catch (_: Throwable) {}; return }
         pool.execute {
             try { copy(i, cout) } catch (_: Throwable) {}
             try { cout.close() } catch (_: Throwable) {}
