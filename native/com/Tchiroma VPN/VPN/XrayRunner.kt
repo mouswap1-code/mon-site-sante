@@ -92,7 +92,12 @@ class XrayRunner(private val ctx: Context) {
         j.put("inbounds", JSONArray().put(inb))
 
         val outs = j.optJSONArray("outbounds")
-        if (outs != null) for (k in 0 until outs.length()) outs.optJSONObject(k)?.let { migrateOutbound(it); resolveOutbound(it) }
+        if (outs != null) for (k in 0 until outs.length()) outs.optJSONObject(k)?.let {
+            migrateOutbound(it)
+            migrateTls(it)
+            resolveOutbound(it)
+        }
+        stripKey(j, "allowInsecure")
 
         val routing = j.optJSONObject("routing")
         if (routing != null) {
@@ -112,6 +117,73 @@ class XrayRunner(private val ctx: Context) {
         val ss = ob.optJSONObject("streamSettings") ?: JSONObject().also { ob.put("streamSettings", it) }
         val so = ss.optJSONObject("sockopt") ?: JSONObject().also { ss.put("sockopt", it) }
         if (so.optString("dialerProxy").isEmpty()) so.put("dialerProxy", tag)
+    }
+
+    /**
+     * "allowInsecure" a été supprimé de Xray. Pour garder le même comportement
+     * (accepter le certificat du serveur), on lit son certificat et on l'épingle
+     * avec "pinnedPeerCertSha256".
+     */
+    private fun migrateTls(ob: JSONObject) {
+        val stream = ob.optJSONObject("streamSettings") ?: return
+        val tls = stream.optJSONObject("tlsSettings") ?: return
+        if (!tls.has("allowInsecure")) return
+        val insecure = tls.optBoolean("allowInsecure")
+        tls.remove("allowInsecure")
+        if (!insecure || tls.optString("pinnedPeerCertSha256").isNotEmpty()) return
+        val (host, port) = firstNode(ob) ?: return
+        val sni = tls.optString("serverName").ifEmpty { host }
+        val hash = fetchCertSha256(host, port, sni)
+        if (hash != null) tls.put("pinnedPeerCertSha256", hash)
+        else if (!isIp(host) && sni != host && tls.optString("verifyPeerCertByName").isEmpty())
+            tls.put("verifyPeerCertByName", host)
+    }
+
+    private fun firstNode(ob: JSONObject): Pair<String, Int>? {
+        val st = ob.optJSONObject("settings") ?: return null
+        val n = st.optJSONArray("vnext")?.optJSONObject(0)
+            ?: st.optJSONArray("servers")?.optJSONObject(0)
+            ?: (if (st.has("address")) st else null)
+            ?: return null
+        val h = n.optString("address")
+        if (h.isEmpty()) return null
+        return Pair(h, n.optInt("port", 443))
+    }
+
+    /** Empreinte SHA-256 (hex) du certificat présenté par le serveur. */
+    private fun fetchCertSha256(host: String, port: Int, sni: String): String? = try {
+        val tm = arrayOf<javax.net.ssl.TrustManager>(object : javax.net.ssl.X509TrustManager {
+            override fun checkClientTrusted(c: Array<java.security.cert.X509Certificate>?, a: String?) {}
+            override fun checkServerTrusted(c: Array<java.security.cert.X509Certificate>?, a: String?) {}
+            override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = arrayOf()
+        })
+        val ctx = javax.net.ssl.SSLContext.getInstance("TLS")
+        ctx.init(null, tm, java.security.SecureRandom())
+        val raw = Socket()
+        raw.connect(InetSocketAddress(host, port), 8000)
+        raw.soTimeout = 8000
+        val ssl = ctx.socketFactory.createSocket(raw, sni, port, true) as javax.net.ssl.SSLSocket
+        if (!isIp(sni)) {
+            val p = ssl.sslParameters
+            p.serverNames = listOf(javax.net.ssl.SNIHostName(sni))
+            ssl.sslParameters = p
+        }
+        ssl.startHandshake()
+        val cert = ssl.session.peerCertificates[0].encoded
+        try { ssl.close() } catch (_: Throwable) {}
+        java.security.MessageDigest.getInstance("SHA-256").digest(cert)
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    } catch (_: Throwable) { null }
+
+    private fun stripKey(o: Any?, key: String) {
+        when (o) {
+            is JSONObject -> {
+                o.remove(key)
+                val names = o.keys().asSequence().toList()
+                for (k in names) stripKey(o.opt(k), key)
+            }
+            is JSONArray -> for (i in 0 until o.length()) stripKey(o.opt(i), key)
+        }
     }
 
     private fun isIp(h: String) = h.contains(':') || Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(h)
