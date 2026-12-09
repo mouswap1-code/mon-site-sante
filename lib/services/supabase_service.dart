@@ -31,6 +31,8 @@ class SupabaseService {
 
   SupabaseService({http.Client? client}) : _client = client ?? http.Client();
 
+  // Les nouvelles clés Supabase (sb_publishable_...) ne sont pas des JWT :
+  // elles ne doivent être envoyées que dans l'en-tête `apikey`.
   Map<String, String> get _headers => {
         'apikey': supabaseKey,
         if (!supabaseKey.startsWith('sb_'))
@@ -45,9 +47,6 @@ class SupabaseService {
     return cleaned.length > 160 ? '${cleaned.substring(0, 160)}...' : cleaned;
   }
 
-  // ==========================================================
-  //   GESTION DE L'ID UNIQUE DU TÉLÉPHONE
-  // ==========================================================
   Future<String> getOrCreateDeviceId() async {
     final prefs = await SharedPreferences.getInstance();
     final existing = prefs.getString(_prefDeviceId);
@@ -74,9 +73,6 @@ class SupabaseService {
     return 'Mobile Tchiroma Client';
   }
 
-  // ==========================================================
-  //   RESTAURATION & SAUVEGARDE DE LA SESSION
-  // ==========================================================
   Future<ClientSession?> restoreSavedSession() async {
     final prefs = await SharedPreferences.getInstance();
     final codeRaw = prefs.getString(_prefCodeJson);
@@ -129,9 +125,65 @@ class SupabaseService {
     await prefs.remove(_prefIsDemo);
   }
 
-  // ==========================================================
-  //   ACTIVATION DU CODE (LE COEUR DU SYSTÈME)
-  // ==========================================================
+  Future<Map<String, dynamic>> _rpc(
+    String fn,
+    Map<String, dynamic> body,
+  ) async {
+    final uri = Uri.parse('$supabaseUrl/rest/v1/rpc/$fn');
+    final http.Response resp;
+    try {
+      resp = await _client
+          .post(uri, headers: _headers, body: jsonEncode(body))
+          .timeout(const Duration(seconds: 15));
+    } catch (_) {
+      throw const SupabaseException(
+        'Impossible de joindre le serveur Supabase. Vérifiez votre connexion internet.',
+      );
+    }
+
+    if (resp.statusCode == 404) {
+      throw const SupabaseException(
+        'Fonction Supabase introuvable. Exécutez le script supabase_1_roles.sql, supabase_2_etat.sql et supabase_3_appli.sql dans Supabase.',
+      );
+    }
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      throw SupabaseException(
+        'Erreur Supabase (${resp.statusCode}). ${_shortBody(resp.body)}',
+      );
+    }
+
+    final decoded = jsonDecode(resp.body);
+    if (decoded is Map) {
+      return Map<String, dynamic>.from(decoded);
+    }
+    throw const SupabaseException('Réponse Supabase invalide.');
+  }
+
+  SyncResult _parseResult(Map<String, dynamic> m) {
+    final status = syncStatusFromString((m['status'] ?? '').toString());
+    ClientSession? session;
+    final c = m['code'];
+    final d = m['device'];
+    if (c is Map && d is Map) {
+      final servers = <VpnServer>[];
+      final raw = m['servers'];
+      if (raw is List) {
+        for (final e in raw) {
+          if (e is Map) {
+            servers.add(VpnServer.fromJson(Map<String, dynamic>.from(e)));
+          }
+        }
+      }
+      session = ClientSession(
+        code: ActivationCode.fromJson(Map<String, dynamic>.from(c)),
+        device: DeviceRecord.fromJson(Map<String, dynamic>.from(d)),
+        servers: servers,
+        isDemo: false,
+      );
+    }
+    return SyncResult(status, session);
+  }
+
   Future<ClientSession> activateCode(String rawCode) async {
     final normalized = rawCode.trim().toUpperCase();
     if (normalized.isEmpty) {
@@ -140,332 +192,62 @@ class SupabaseService {
 
     final deviceId = await getOrCreateDeviceId();
 
-    // --- CODE DÉMO (pour les tests) ---
     if (normalized == demoCode) {
       final demoSession = _buildDemoSession(deviceId);
       await saveSession(demoSession);
       return demoSession;
     }
 
-    // 1. Vérifier le code dans la table `codes`
-    final codeUri = Uri.parse(
-      '$supabaseUrl/rest/v1/codes?code=eq.${Uri.encodeComponent(normalized)}&select=*',
+    final result = _parseResult(
+      await _rpc('app_activate', {
+        'p_code': normalized,
+        'p_device_id': deviceId,
+        'p_device_name': _getDeviceDisplayName(),
+      }),
     );
 
-    final http.Response codeResp;
-    try {
-      codeResp = await _client
-          .get(codeUri, headers: _headers)
-          .timeout(const Duration(seconds: 15));
-    } catch (_) {
-      throw const SupabaseException(
-        'Impossible de joindre le serveur Supabase. Vérifiez votre connexion internet.',
-      );
+    final session = result.session;
+    if (!result.isOk || session == null) {
+      throw SupabaseException(result.message);
     }
-
-    if (codeResp.statusCode < 200 || codeResp.statusCode >= 300) {
-      throw SupabaseException(
-        'Erreur Supabase (${codeResp.statusCode}) lors de la vérification du code. ${_shortBody(codeResp.body)}',
-      );
-    }
-
-    final codeRows = jsonDecode(codeResp.body) as List;
-    if (codeRows.isEmpty) {
-      throw const SupabaseException('Code d\'activation introuvable.');
-    }
-
-    final code = ActivationCode.fromJson(
-      Map<String, dynamic>.from(codeRows.first as Map),
-    );
-
-    if (!code.actif) {
-      throw const SupabaseException(
-        'Ce code d\'activation a été désactivé par l\'administrateur.',
-      );
-    }
-
-    // --- RÈGLE DE FER : 1 code = 1 téléphone ---
-    final usedByOtherDevice = code.isUsed &&
-        code.deviceActivatedId != null &&
-        code.deviceActivatedId!.isNotEmpty &&
-        code.deviceActivatedId != deviceId;
-
-    if (usedByOtherDevice) {
-      throw const SupabaseException(
-        'Ce code est déjà activé sur un autre appareil.',
-      );
-    }
-
-    // 2. Verrouiller le code sur ce téléphone
-    if (!code.isUsed || code.deviceActivatedId != deviceId) {
-      final patchCodeUri = Uri.parse(
-        '$supabaseUrl/rest/v1/codes?id=eq.${Uri.encodeComponent(code.id)}',
-      );
-      final patchResp = await _client
-          .patch(
-            patchCodeUri,
-            headers: _headers,
-            body: jsonEncode({
-              'is_used': true,
-              'device_activated_id': deviceId,
-            }),
-          )
-          .timeout(const Duration(seconds: 15));
-
-      if (patchResp.statusCode < 200 || patchResp.statusCode >= 300) {
-        throw const SupabaseException(
-          'Échec de liaison du code à cet appareil.',
-        );
-      }
-    }
-
-    final updatedCode = ActivationCode(
-      id: code.id,
-      code: code.code,
-      nom: code.nom,
-      configs: code.configs,
-      actif: code.actif,
-      isUsed: true,
-      deviceActivatedId: deviceId,
-      expiresAt: code.expiresAt,
-    );
-
-    // 3. Créer ou mettre à jour l'entrée dans `devices`
-    final device = await _upsertDevice(
-      deviceId: deviceId,
-      codeId: updatedCode.id,
-    );
-
-    if (device.bloque) {
-      throw const SupabaseException(
-        'Cet appareil est bloqué par l\'administrateur.',
-      );
-    }
-
-    // 4. Récupérer les serveurs associés au code
-    final servers = await _fetchServersForCode(updatedCode);
-    if (servers.isEmpty) {
+    if (session.servers.isEmpty) {
       throw const SupabaseException(
         'Aucun serveur VPN n\'est associé à ce code.',
       );
     }
 
-    final session = ClientSession(
-      code: updatedCode,
-      device: device,
-      servers: servers,
-      isDemo: false,
-    );
     await saveSession(session);
     return session;
   }
 
-  // ==========================================================
-  //   INSERTION / MISE À JOUR DE L'APPAREIL
-  // ==========================================================
-  Future<DeviceRecord> _upsertDevice({
-    required String deviceId,
-    required String codeId,
-  }) async {
-    final getUri = Uri.parse(
-      '$supabaseUrl/rest/v1/devices?device_id=eq.${Uri.encodeComponent(deviceId)}&select=*',
-    );
-    final getResp = await _client
-        .get(getUri, headers: _headers)
-        .timeout(const Duration(seconds: 15));
-
-    if (getResp.statusCode >= 200 && getResp.statusCode < 300) {
-      final rows = jsonDecode(getResp.body) as List;
-      if (rows.isNotEmpty) {
-        final existing = DeviceRecord.fromJson(
-          Map<String, dynamic>.from(rows.first as Map),
-        );
-        // Mise à jour du device existant
-        final patchUri = Uri.parse(
-          '$supabaseUrl/rest/v1/devices?device_id=eq.${Uri.encodeComponent(deviceId)}',
-        );
-        final patchResp = await _client.patch(
-          patchUri,
-          headers: _headers,
-          body: jsonEncode({
-            'code_id': codeId, // ⚠️ CORRECTION : code_id (sans s)
-            'last_seen': DateTime.now().toUtc().toIso8601String(),
-          }),
-        );
-        if (patchResp.statusCode >= 200 && patchResp.statusCode < 300) {
-          final patchedRows = jsonDecode(patchResp.body) as List;
-          if (patchedRows.isNotEmpty) {
-            return DeviceRecord.fromJson(
-              Map<String, dynamic>.from(patchedRows.first as Map),
-            );
-          }
-        }
-        return existing;
-      }
-    }
-
-    // Création d'un nouveau device
-    final insertUri = Uri.parse('$supabaseUrl/rest/v1/devices');
-    final insertResp = await _client
-        .post(
-          insertUri,
-          headers: _headers,
-          body: jsonEncode({
-            'device_id': deviceId,
-            'nom': _getDeviceDisplayName(),
-            'code_id': codeId, // ⚠️ CORRECTION : code_id (sans s)
-            'last_seen': DateTime.now().toUtc().toIso8601String(),
-            'data_used_gb': 0.0,
-            'bloque': false,
-          }),
-        )
-        .timeout(const Duration(seconds: 15));
-
-    if (insertResp.statusCode >= 200 && insertResp.statusCode < 300) {
-      final rows = jsonDecode(insertResp.body) as List;
-      if (rows.isNotEmpty) {
-        return DeviceRecord.fromJson(
-          Map<String, dynamic>.from(rows.first as Map),
-        );
-      }
-    }
-
-    return DeviceRecord(
-      deviceId: deviceId,
-      nom: _getDeviceDisplayName(),
-      codeId: codeId, // ⚠️ CORRECTION : codeId au lieu de codesId
-      lastSeen: DateTime.now().toUtc(),
-      dataUsedGb: 0.0,
-      bloque: false,
-    );
-  }
-
-  // ==========================================================
-  //   RÉCUPÉRATION DES SERVEURS
-  // ==========================================================
-  Future<List<VpnServer>> _fetchServersForCode(ActivationCode code) async {
-    // 1. Extraire les IDs numériques des configs
-    final ids = code.configs
-        .map((c) => c.serverId.trim())
-        .where((id) => id.isNotEmpty)
-        .toSet()
-        .toList();
-
-    if (ids.isEmpty) {
-      return [];
-    }
-
-    // 2. Construire la requête (IDs numériques sans guillemets)
-    final joined = ids.join(',');
-    final uri = Uri.parse(
-      '$supabaseUrl/rest/v1/servers?id=in.($joined)&select=*',
-    );
-
-    final resp = await _client
-        .get(uri, headers: _headers)
-        .timeout(const Duration(seconds: 15));
-
-    if (resp.statusCode < 200 || resp.statusCode >= 300) {
-      throw SupabaseException(
-        'Erreur lors de la récupération des serveurs (${resp.statusCode}).',
-      );
-    }
-
-    final rows = jsonDecode(resp.body) as List;
-    return rows
-        .map((e) => VpnServer.fromJson(Map<String, dynamic>.from(e as Map)))
-        .toList();
-  }
-
-  // ==========================================================
-  //   RAFRAÎCHISSEMENT DE LA SESSION
-  // ==========================================================
-  Future<ClientSession> refreshSession(ClientSession current) async {
-    if (current.isDemo) {
-      return current;
-    }
-
-    final servers = await _fetchServersForCode(current.code);
-    final deviceUri = Uri.parse(
-      '$supabaseUrl/rest/v1/devices?device_id=eq.${Uri.encodeComponent(current.device.deviceId)}&select=*',
-    );
-
-    DeviceRecord latestDevice = current.device;
-    final devResp = await _client
-        .get(deviceUri, headers: _headers)
-        .timeout(const Duration(seconds: 12));
-    if (devResp.statusCode >= 200 && devResp.statusCode < 300) {
-      final rows = jsonDecode(devResp.body) as List;
-      if (rows.isNotEmpty) {
-        latestDevice = DeviceRecord.fromJson(
-          Map<String, dynamic>.from(rows.first as Map),
-        );
-      }
-    }
-
-    final updated = current.copyWith(
-      servers: servers,
-      device: latestDevice,
-    );
-    await saveSession(updated);
-    return updated;
-  }
-
-  // ==========================================================
-  //   SYNCHRONISATION DE LA CONSOMMATION
-  // ==========================================================
-  Future<DeviceRecord> syncDeviceUsage({
-    required ClientSession session,
-    required double dataUsedGb,
+  /// Synchronise l'état avec le panel : blocage, désactivation, expiration,
+  /// quota, suppression, serveurs. `deltaGb` = consommation depuis la
+  /// dernière synchro (ajoutée côté serveur, sans écraser le panel).
+  Future<SyncResult> syncSession(
+    ClientSession current, {
+    double deltaGb = 0,
     String? serverId,
   }) async {
-    final now = DateTime.now().toUtc();
-    if (session.isDemo) {
-      final updatedDevice = session.device.copyWith(
-        lastSeen: now,
-        dataUsedGb: dataUsedGb,
-        serverId: serverId,
-      );
-      await saveSession(session.copyWith(device: updatedDevice));
-      return updatedDevice;
+    if (current.isDemo) {
+      return SyncResult(SyncStatus.ok, current);
     }
 
-    final patchUri = Uri.parse(
-      '$supabaseUrl/rest/v1/devices?device_id=eq.${Uri.encodeComponent(session.device.deviceId)}',
+    final result = _parseResult(
+      await _rpc('app_sync', {
+        'p_code': current.code.code,
+        'p_device_id': current.device.deviceId,
+        'p_delta_gb': double.parse(deltaGb.toStringAsFixed(6)),
+        'p_server_id': serverId,
+      }),
     );
 
-    // On envoie la NOUVELLE valeur totale (pas l'incrément)
-    final payload = <String, dynamic>{
-      'last_seen': now.toIso8601String(),
-      'data_used_gb': double.parse(dataUsedGb.toStringAsFixed(4)),
-      if (serverId != null) 'server_id': serverId,
-    };
-
-    final resp = await _client
-        .patch(patchUri, headers: _headers, body: jsonEncode(payload))
-        .timeout(const Duration(seconds: 12));
-
-    if (resp.statusCode >= 200 && resp.statusCode < 300) {
-      final rows = jsonDecode(resp.body) as List;
-      if (rows.isNotEmpty) {
-        final updatedDevice = DeviceRecord.fromJson(
-          Map<String, dynamic>.from(rows.first as Map),
-        );
-        await saveSession(session.copyWith(device: updatedDevice));
-        return updatedDevice;
-      }
+    final session = result.session;
+    if (session != null) {
+      await saveSession(session);
     }
-
-    return session.device.copyWith(
-      lastSeen: now,
-      dataUsedGb: dataUsedGb,
-      serverId: serverId,
-    );
+    return result;
   }
 
-  // ==========================================================
-  //   CODE DÉMO (POUR LES TESTS)
-  // ==========================================================
   ClientSession _buildDemoSession(String deviceId) {
     final expiry = DateTime.now().add(const Duration(days: 30));
     final code = ActivationCode(
@@ -478,7 +260,25 @@ class SupabaseService {
       expiresAt: expiry,
       configs: [
         ServerConfigQuota(
-          serverId: '1',
+          serverId: 'srv-fr-v2ray',
+          jours: 30,
+          quotaGo: 50,
+          expiresAt: expiry,
+        ),
+        ServerConfigQuota(
+          serverId: 'srv-de-ssh',
+          jours: 30,
+          quotaGo: 50,
+          expiresAt: expiry,
+        ),
+        ServerConfigQuota(
+          serverId: 'srv-us-slowdns',
+          jours: 30,
+          quotaGo: 25,
+          expiresAt: expiry,
+        ),
+        ServerConfigQuota(
+          serverId: 'srv-sg-hysteria',
           jours: 30,
           quotaGo: 50,
           expiresAt: expiry,
@@ -490,7 +290,7 @@ class SupabaseService {
       id: 'demo-device-01',
       deviceId: deviceId,
       nom: _getDeviceDisplayName(),
-      codeId: code.id,
+      codesId: code.id,
       lastSeen: DateTime.now().toUtc(),
       dataUsedGb: 1.42,
       bloque: false,
@@ -498,7 +298,7 @@ class SupabaseService {
 
     const servers = [
       VpnServer(
-        id: '1',
+        id: 'srv-fr-v2ray',
         nom: 'Paris Premium WS',
         type: 'V2Ray',
         data: {
@@ -510,6 +310,47 @@ class SupabaseService {
           'wsPath': '/tchiroma-ws',
           'SNI': 'cdn-fr.tchiroma.net',
           'ServerUser': 'b8f4e2a1-9c12-4d34-9b10-tchiroma0001',
+        },
+      ),
+      VpnServer(
+        id: 'srv-de-ssh',
+        nom: 'Francfort SSH + SSL',
+        type: 'SSH',
+        data: {
+          'Flag': '🇩🇪',
+          'ServerIP': 'de1.tchiroma.net',
+          'ServerPort': '22',
+          'SSLPort': '443',
+          'SNI': 'm.google.com',
+          'ServerUser': 'tch_vip01',
+          'ServerPass': '••••••••',
+          'Payload':
+              'GET wss://[host]/ HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]',
+        },
+      ),
+      VpnServer(
+        id: 'srv-us-slowdns',
+        nom: 'New York SlowDNS',
+        type: 'SlowDNS',
+        data: {
+          'Flag': '🇺🇸',
+          'ServerIP': 'us1.tchiroma.net',
+          'ServerPort': '5300',
+          'SlowDns': 'ns1.tchiroma.net',
+          'ServerUser': 'tch_dns01',
+          'ServerPass': '••••••••',
+        },
+      ),
+      VpnServer(
+        id: 'srv-sg-hysteria',
+        nom: 'Singapour Hysteria UDP',
+        type: 'Hysteria',
+        data: {
+          'Flag': '🇸🇬',
+          'ServerIP': 'sg1.tchiroma.net',
+          'ServerPort': '36712',
+          'SNI': 'bing.com',
+          'ServerUser': 'tch_hy_auth_9981',
         },
       ),
     ];
