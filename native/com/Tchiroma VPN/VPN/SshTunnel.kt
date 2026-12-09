@@ -28,7 +28,28 @@ class SshTunnel(private val c: JSONObject) {
 
     val isAlive: Boolean get() = ::session.isInitialized && session.isConnected
 
+    /** Plusieurs essais : le réseau mobile coupe parfois la première tentative. */
     fun connect() {
+        var last: Throwable? = null
+        for (attempt in 1..3) {
+            try {
+                connectOnce()
+                return
+            } catch (e: Throwable) {
+                last = e
+                val m = (e.message ?: "") + " " + (e.cause?.message ?: "")
+                val retryable = m.contains("reset", true) || m.contains("timed out", true) ||
+                    m.contains("timeout", true) || m.contains("Broken pipe", true) ||
+                    m.contains("banni", true) || m.contains("closed", true) || m.contains("ferm", true)
+                if (!retryable || attempt == 3) throw e
+                try { if (::session.isInitialized) session.disconnect() } catch (_: Throwable) {}
+                Thread.sleep(700L * attempt)
+            }
+        }
+        throw last ?: IllegalStateException("Connexion SSH impossible.")
+    }
+
+    private fun connectOnce() {
         val user = c.optString("user")
         val pass = c.optString("pass")
         if (user.isEmpty() || pass.isEmpty()) throw IllegalStateException("Identifiants SSH manquants sur ce serveur.")
