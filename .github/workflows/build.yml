@@ -43,7 +43,7 @@ jobs:
           DEST=android/app/src/main/kotlin/$(echo "$PKG" | tr . /)
           mkdir -p "$DEST" android/app/src/main/kotlin/com/tchiroma/vpn
           sed "s/__PKG__/$PKG/" native/MainActivity.kt.tpl > "$DEST/MainActivity.kt"
-          cp native/com/tchiroma/vpn/*.kt android/app/src/main/kotlin/com/tchiroma/vpn/
+          find native -name '*.kt' -exec cp {} android/app/src/main/kotlin/com/tchiroma/vpn/ \;
           mkdir -p android/app/libs
           curl -fL --retry 3 -o android/app/libs/libv2ray.aar https://github.com/2dust/AndroidLibXrayLite/releases/latest/download/libv2ray.aar || { echo "libv2ray.aar indisponible : Xray desactive"; rm -f android/app/libs/libv2ray.aar; }
           python3 - <<'PY2'
