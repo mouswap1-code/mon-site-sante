@@ -92,7 +92,7 @@ class XrayRunner(private val ctx: Context) {
         j.put("inbounds", JSONArray().put(inb))
 
         val outs = j.optJSONArray("outbounds")
-        if (outs != null) for (k in 0 until outs.length()) outs.optJSONObject(k)?.let { resolveOutbound(it) }
+        if (outs != null) for (k in 0 until outs.length()) outs.optJSONObject(k)?.let { migrateOutbound(it); resolveOutbound(it) }
 
         val routing = j.optJSONObject("routing")
         if (routing != null) {
@@ -101,6 +101,17 @@ class XrayRunner(private val ctx: Context) {
         }
         if (!j.has("dns")) j.put("dns", JSONObject().put("servers", JSONArray().put("8.8.8.8").put("1.1.1.1")))
         return j.toString()
+    }
+
+    /** Anciennes configs (v2rayNG...) : "proxySettings" remplacé par "streamSettings.sockopt.dialerProxy". */
+    private fun migrateOutbound(ob: JSONObject) {
+        if (!ob.has("proxySettings")) return
+        val tag = ob.optJSONObject("proxySettings")?.optString("tag").orEmpty()
+        ob.remove("proxySettings")
+        if (tag.isEmpty()) return
+        val ss = ob.optJSONObject("streamSettings") ?: JSONObject().also { ob.put("streamSettings", it) }
+        val so = ss.optJSONObject("sockopt") ?: JSONObject().also { ss.put("sockopt", it) }
+        if (so.optString("dialerProxy").isEmpty()) so.put("dialerProxy", tag)
     }
 
     private fun isIp(h: String) = h.contains(':') || Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(h)
