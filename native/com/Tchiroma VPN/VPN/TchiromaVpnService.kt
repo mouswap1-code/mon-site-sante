@@ -105,7 +105,7 @@ class TchiromaVpnService : VpnService() {
             .addDnsServer("1.1.1.1")
         // Les connexions de l'appli elle-même (SSH / Xray) ne passent pas dans le tunnel.
         b.addDisallowedApplication(packageName)
-        val pfd = b.establish() ?: throw IllegalStateException("Permission VPN refusée par Android.")
+        val pfd = b.establish() ?: throw IllegalStateException("Android a refusé le VPN : un autre VPN est actif (NPV, etc.). Déconnectez-le, désactivez son « VPN permanent », puis réessayez.")
         tun = pfd
 
         val log = CrashReporter.hevLog() ?: File(filesDir, "hev.log")
