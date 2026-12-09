@@ -197,8 +197,8 @@ class StatusBadge extends StatelessWidget {
         break;
     }
 
-    final bg = Color.fromRGBO(base.red, base.green, base.blue, 0.14);
-    final border = Color.fromRGBO(base.red, base.green, base.blue, 0.35);
+    final bg = base.withValues(alpha: 0.14);
+    final border = base.withValues(alpha: 0.35);
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
