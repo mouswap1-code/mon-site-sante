@@ -622,8 +622,8 @@ class VpnEngineService extends ChangeNotifier {
         'payload': payload,
         'host': payloadHost,
         'port': _port(s.serverPort, 22),
-        'user': s.serverUser,
-        'pass': s.serverPass,
+        'user': s.serverUser.trim(),
+        'pass': s.serverPass.trim(),
       },
     };
   }
