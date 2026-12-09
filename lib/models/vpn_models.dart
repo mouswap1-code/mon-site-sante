@@ -1,664 +1,520 @@
 import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
 
-// Pays africains : nom (sans accents ni espaces) -> code ISO à 2 lettres.
-const Map<String, String> _africanCountryCodes = {
-  'algerie': 'DZ',
-  'algeria': 'DZ',
-  'angola': 'AO',
-  'benin': 'BJ',
-  'botswana': 'BW',
-  'burkinafaso': 'BF',
-  'burundi': 'BI',
-  'capvert': 'CV',
-  'caboverde': 'CV',
-  'capeverde': 'CV',
-  'cameroun': 'CM',
-  'cameroon': 'CM',
-  'centrafrique': 'CF',
-  'republiquecentrafricaine': 'CF',
-  'centralafricanrepublic': 'CF',
-  'tchad': 'TD',
-  'chad': 'TD',
-  'comores': 'KM',
-  'comoros': 'KM',
-  'congo': 'CG',
-  'congobrazzaville': 'CG',
-  'republiqueducongo': 'CG',
-  'republicofthecongo': 'CG',
-  'rdcongo': 'CD',
-  'rdc': 'CD',
-  'congokinshasa': 'CD',
-  'drcongo': 'CD',
-  'democraticrepublicofthecongo': 'CD',
-  'republiquedemocratiqueducongo': 'CD',
-  'cotedivoire': 'CI',
-  'ivorycoast': 'CI',
-  'djibouti': 'DJ',
-  'egypte': 'EG',
-  'egypt': 'EG',
-  'guineeequatoriale': 'GQ',
-  'equatorialguinea': 'GQ',
-  'erythree': 'ER',
-  'eritrea': 'ER',
-  'eswatini': 'SZ',
-  'swaziland': 'SZ',
-  'ethiopie': 'ET',
-  'ethiopia': 'ET',
-  'gabon': 'GA',
-  'gambie': 'GM',
-  'gambia': 'GM',
-  'ghana': 'GH',
-  'guinee': 'GN',
-  'guinea': 'GN',
-  'guineebissau': 'GW',
-  'guineabissau': 'GW',
-  'kenya': 'KE',
-  'lesotho': 'LS',
-  'liberia': 'LR',
-  'libye': 'LY',
-  'libya': 'LY',
-  'madagascar': 'MG',
-  'malawi': 'MW',
-  'mali': 'ML',
-  'mauritanie': 'MR',
-  'mauritania': 'MR',
-  'maurice': 'MU',
-  'mauritius': 'MU',
-  'maroc': 'MA',
-  'morocco': 'MA',
-  'mozambique': 'MZ',
-  'namibie': 'NA',
-  'namibia': 'NA',
-  'niger': 'NE',
-  'nigeria': 'NG',
-  'rwanda': 'RW',
-  'saotomeetprincipe': 'ST',
-  'saotomeandprincipe': 'ST',
-  'senegal': 'SN',
-  'seychelles': 'SC',
-  'sierraleone': 'SL',
-  'somalie': 'SO',
-  'somalia': 'SO',
-  'afriquedusud': 'ZA',
-  'southafrica': 'ZA',
-  'soudandusud': 'SS',
-  'southsudan': 'SS',
-  'soudan': 'SD',
-  'sudan': 'SD',
-  'tanzanie': 'TZ',
-  'tanzania': 'TZ',
-  'togo': 'TG',
-  'tunisie': 'TN',
-  'tunisia': 'TN',
-  'ouganda': 'UG',
-  'uganda': 'UG',
-  'zambie': 'ZM',
-  'zambia': 'ZM',
-  'zimbabwe': 'ZW',
-};
+import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 
-String _normalizeCountryName(String input) {
-  const from = 'àáâãäçèéêëìíîïñòóôõöùúûü';
-  const to = 'aaaaaceeeeiiiinooooouuuu';
-  final buf = StringBuffer();
-  for (final ch in input.toLowerCase().split('')) {
-    final i = from.indexOf(ch);
-    buf.write(i >= 0 ? to[i] : ch);
-  }
-  return buf.toString().replaceAll(RegExp(r'[^a-z]'), '');
+import '../models/vpn_models.dart';
+
+class SupabaseException implements Exception {
+  final String message;
+  const SupabaseException(this.message);
+
+  @override
+  String toString() => message;
 }
 
-String _codeToFlagEmoji(String code) {
-  return String.fromCharCodes(
-    code.toUpperCase().codeUnits.map((c) => 0x1F1E6 + c - 0x41),
-  );
-}
+class SupabaseService {
+  static const String supabaseUrl = 'https://qstexkucbgveakncwlmt.supabase.co';
+  static const String supabaseKey =
+      'sb_publishable_7C1_MDH6qDhZQf8Cofhrbw_fIx2jbEX';
+  static const String demoCode = 'TCH-DEMO2025';
 
-class ServerConfigQuota {
-  final String serverId;
-  final int jours;
-  final double quotaGo;
-  final DateTime? expiresAt;
+  static const String _prefDeviceId = 'tchiroma_device_id';
+  static const String _prefCodeJson = 'tchiroma_saved_code';
+  static const String _prefDeviceJson = 'tchiroma_saved_device';
+  static const String _prefServersJson = 'tchiroma_saved_servers';
+  static const String _prefIsDemo = 'tchiroma_is_demo';
 
-  const ServerConfigQuota({
-    required this.serverId,
-    required this.jours,
-    required this.quotaGo,
-    this.expiresAt,
-  });
+  final http.Client _client;
 
-  factory ServerConfigQuota.fromJson(Map<String, dynamic> json) {
-    return ServerConfigQuota(
-      serverId: (json['server_id'] ?? '').toString(),
-      jours: int.tryParse((json['jours'] ?? '30').toString()) ?? 30,
-      quotaGo: double.tryParse((json['quota_go'] ?? '0').toString()) ?? 0.0,
-      expiresAt: json['expires_at'] != null
-          ? DateTime.tryParse(json['expires_at'].toString())
-          : null,
-    );
-  }
+  SupabaseService({http.Client? client}) : _client = client ?? http.Client();
 
-  Map<String, dynamic> toJson() => {
-        'server_id': serverId,
-        'jours': jours,
-        'quota_go': quotaGo,
-        'expires_at': expiresAt?.toIso8601String(),
+  Map<String, String> get _headers => {
+        'apikey': supabaseKey,
+        if (!supabaseKey.startsWith('sb_'))
+          'Authorization': 'Bearer $supabaseKey',
+        'Content-Type': 'application/json',
+        'Prefer': 'return=representation',
       };
 
-  bool get isExpired => expiresAt != null && DateTime.now().isAfter(expiresAt!);
-}
+  String _shortBody(String body) {
+    final cleaned = body.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (cleaned.isEmpty) return '';
+    return cleaned.length > 160 ? '${cleaned.substring(0, 160)}...' : cleaned;
+  }
 
-class ActivationCode {
-  final String id;
-  final String code;
-  final String nom;
-  final List<ServerConfigQuota> configs;
-  final bool actif;
-  final bool isUsed;
-  final String? deviceActivatedId;
-  final DateTime? expiresAt;
-
-  const ActivationCode({
-    required this.id,
-    required this.code,
-    required this.nom,
-    required this.configs,
-    required this.actif,
-    required this.isUsed,
-    this.deviceActivatedId,
-    this.expiresAt,
-  });
-
-  factory ActivationCode.fromJson(Map<String, dynamic> json) {
-    final rawConfigs = json['configs'];
-    final parsedConfigs = <ServerConfigQuota>[];
-    if (rawConfigs is List) {
-      for (final item in rawConfigs) {
-        if (item is Map<String, dynamic>) {
-          parsedConfigs.add(ServerConfigQuota.fromJson(item));
-        } else if (item is Map) {
-          parsedConfigs.add(
-            ServerConfigQuota.fromJson(Map<String, dynamic>.from(item)),
-          );
-        }
-      }
+  Future<String> getOrCreateDeviceId() async {
+    final prefs = await SharedPreferences.getInstance();
+    final existing = prefs.getString(_prefDeviceId);
+    if (existing != null && existing.isNotEmpty) {
+      return existing;
     }
 
-    return ActivationCode(
-      id: (json['id'] ?? '').toString(),
-      code: (json['code'] ?? '').toString(),
-      nom: (json['nom'] ?? 'Accès Tchiroma').toString(),
-      configs: parsedConfigs,
-      actif: json['actif'] == true,
-      isUsed: json['is_used'] == true,
-      deviceActivatedId: json['device_activated_id']?.toString(),
-      expiresAt: json['expires_at'] != null
-          ? DateTime.tryParse(json['expires_at'].toString())
-          : null,
-    );
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    final rand = Random.secure();
+    final suffix = List.generate(
+      10,
+      (_) => chars[rand.nextInt(chars.length)],
+    ).join();
+    final generated = 'TCH-DEV-$suffix';
+    await prefs.setString(_prefDeviceId, generated);
+    return generated;
   }
 
-  Map<String, dynamic> toJson() => {
-        'id': id,
-        'code': code,
-        'nom': nom,
-        'configs': configs.map((c) => c.toJson()).toList(),
-        'actif': actif,
-        'is_used': isUsed,
-        'device_activated_id': deviceActivatedId,
-        'expires_at': expiresAt?.toIso8601String(),
-      };
-
-  ServerConfigQuota? quotaForServer(String serverId) {
-    for (final cfg in configs) {
-      if (cfg.serverId == serverId) {
-        return cfg;
-      }
-    }
-    return configs.isNotEmpty ? configs.first : null;
-  }
-
-  /// Date d'expiration globale : celle du code, sinon la plus lointaine des
-  /// expirations par serveur (le panel enregistre la durée par serveur).
-  DateTime? get effectiveExpiry {
-    if (expiresAt != null) return expiresAt;
-    if (configs.isEmpty) return null;
-    DateTime? latest;
-    for (final cfg in configs) {
-      final e = cfg.expiresAt;
-      if (e == null) return null; // un serveur sans limite => pas d'expiration globale
-      if (latest == null || e.isAfter(latest)) latest = e;
-    }
-    return latest;
-  }
-
-  bool get isExpired {
-    final e = effectiveExpiry;
-    if (e == null) return false;
-    return DateTime.now().isAfter(e);
-  }
-}
-
-class VpnServer {
-  final String id;
-  final String nom;
-  final String type;
-  final Map<String, dynamic> data;
-
-  const VpnServer({
-    required this.id,
-    required this.nom,
-    required this.type,
-    required this.data,
-  });
-
-  factory VpnServer.fromJson(Map<String, dynamic> json) {
-    Map<String, dynamic> parsedData = {};
-    final rawData = json['data'];
-    if (rawData is Map<String, dynamic>) {
-      parsedData = rawData;
-    } else if (rawData is Map) {
-      parsedData = Map<String, dynamic>.from(rawData);
-    } else if (rawData is String && rawData.isNotEmpty) {
-      try {
-        final decoded = jsonDecode(rawData);
-        if (decoded is Map) {
-          parsedData = Map<String, dynamic>.from(decoded);
-        }
-      } catch (_) {}
-    }
-
-    return VpnServer(
-      id: (json['id'] ?? '').toString(),
-      nom: (json['nom'] ?? parsedData['MyServer'] ?? 'Serveur VPN').toString(),
-      type: (json['type'] ?? 'SSH').toString(),
-      data: parsedData,
-    );
-  }
-
-  Map<String, dynamic> toJson() => {
-        'id': id,
-        'nom': nom,
-        'type': type,
-        'data': data,
-      };
-
-  String _str(String key, [String fallback = '']) {
-    final v = data[key];
-    if (v == null) return fallback;
-    final t = v.toString().trim();
-    return t.isEmpty ? fallback : t;
-  }
-
-  /// Protocole normalisé. Le panel enregistre D, H, S, P, L, U, V, Y, WS, RT.
-  String get protocol {
-    final t = type.trim().toUpperCase();
-    switch (t) {
-      case 'D':
-        return 'ssh';
-      case 'H':
-        return 'ssh_proxy';
-      case 'S':
-        return 'ssh_ssl';
-      case 'P':
-        return 'ssh_ssl_payload';
-      case 'L':
-        return 'slowdns';
-      case 'U':
-        return 'udp';
-      case 'V':
-        return 'v2ray';
-      case 'Y':
-        return 'hysteria';
-      case 'WS':
-        return 'websocket';
-      case 'RT':
-        return 'request';
-    }
-    if (t.contains('V2RAY') ||
-        t.contains('XRAY') ||
-        t.contains('VLESS') ||
-        t.contains('VMESS')) {
-      return 'v2ray';
-    }
-    if (t.contains('SLOWDNS')) return 'slowdns';
-    if (t.contains('HYSTERIA')) return 'hysteria';
-    if (t.contains('UDP')) return 'udp';
-    if (t.contains('WEBSOCKET') || t.contains('WS')) return 'websocket';
-    if (t.contains('SSL')) return 'ssh_ssl';
-    return 'ssh';
-  }
-
-  String get typeLabel {
-    switch (protocol) {
-      case 'ssh':
-        return 'SSH';
-      case 'ssh_proxy':
-        return 'SSH + Proxy';
-      case 'ssh_ssl':
-        return 'SSH + SSL';
-      case 'ssh_ssl_payload':
-        return 'SSH + SSL + Payload';
-      case 'slowdns':
-        return 'SlowDNS';
-      case 'udp':
-        return 'UDP';
-      case 'v2ray':
-        return 'V2Ray';
-      case 'hysteria':
-        return 'Hysteria';
-      case 'websocket':
-        return 'WebSocket';
-      case 'request':
-        return 'HTTP Request';
-    }
-    return type.toUpperCase();
-  }
-
-  String get flag {
-    final f = (data['Flag'] ??
-            data['flag'] ??
-            data['Country'] ??
-            data['country'] ??
-            data['Pays'] ??
-            data['pays'] ??
-            '')
-        .toString()
-        .trim();
-    if (f.isEmpty) return '🌐';
-    // Code pays à 2 lettres (ex. "Cm", "FR", "SN") -> emoji drapeau
-    if (RegExp(r'^[A-Za-z]{2}$').hasMatch(f)) {
-      return _codeToFlagEmoji(f);
-    }
-    // Nom de pays africain (ex. "Cameroun", "Côte d'Ivoire")
-    final code = _africanCountryCodes[_normalizeCountryName(f)];
-    if (code != null) return _codeToFlagEmoji(code);
-    return f;
-  }
-
-  String get serverIp => _str('ServerIP', _str('host', '0.0.0.0'));
-  String get serverPort => _str('ServerPort', _str('port', '443'));
-  String get sslPort => _str('SSLPort', '443');
-  String get sni => _str('SNI', _str('sni'));
-  String get serverUser => _str('ServerUser');
-  String get serverPass => _str('ServerPass');
-  String get payload => _str('Payload');
-  String get proxyIp => _str('ProxyIP');
-  String get proxyPort => _str('ProxyPort');
-  String get slowDns => _str('SlowDns');
-  String get slowChave => _str('SlowChave');
-  String get nameServer => _str('NameServer', slowDns);
-  String get v2rayJson => _str('v2rayJson');
-  String get wsHost => _str('wsHost');
-  String get wsPort => _str('wsPort', '80');
-  String get wsPath => _str('wsPath', '/');
-  String get wsBackend => _str('wsBackend');
-  String get wsExtraHeaders => _str('wsExtraHeaders');
-  String get wsPayload => _str('wsPayload');
-  String get rtHost => _str('rtHost');
-  String get rtPort => _str('rtPort', '80');
-  String get rtPayload => _str('rtPayload');
-  String get udpServer => _str('udpserver');
-  String get udpAuth => _str('udpauth');
-  String get udpObfs => _str('udpobfs');
-  String get udpBuffer => _str('udpbuffer');
-  String get udpDown => _str('udpdown');
-  String get udpUp => _str('udpup');
-  String get hysteriaServer => _str('hysteriaServer');
-  String get hysteriaAuth => _str('hysteriaAuth');
-  String get hysteriaSni => _str('hysteriaSNI', sni);
-  String get hysteriaReceiveWindow => _str('hysteriaReceiveWindow');
-
-  String _v2rayEndpoint() {
-    if (v2rayJson.isEmpty) return '$serverIp:$serverPort';
+  String _getDeviceDisplayName() {
     try {
-      final decoded = jsonDecode(v2rayJson);
-      final outbounds = decoded['outbounds'] as List;
-      for (final ob in outbounds) {
-        final vnext = ob['settings']?['vnext'];
-        if (vnext is List && vnext.isNotEmpty) {
-          return '${vnext.first['address']}:${vnext.first['port']}';
-        }
-        final servers = ob['settings']?['servers'];
-        if (servers is List && servers.isNotEmpty) {
-          return '${servers.first['address']}:${servers.first['port']}';
-        }
-      }
+      if (Platform.isAndroid) return 'Android Tchiroma Client';
+      if (Platform.isIOS) return 'iOS Tchiroma Client';
     } catch (_) {}
-    return 'Config JSON';
+    return 'Mobile Tchiroma Client';
   }
 
-  String get endpointSummary {
-    switch (protocol) {
-      case 'websocket':
-        return '${wsHost.isNotEmpty ? wsHost : serverIp}:$wsPort';
-      case 'request':
-        return '${rtHost.isNotEmpty ? rtHost : serverIp}:$rtPort';
-      case 'ssh_ssl':
-      case 'ssh_ssl_payload':
-        return '$serverIp:$sslPort';
-      case 'hysteria':
-        return hysteriaServer.isNotEmpty
-            ? hysteriaServer
-            : '$serverIp:$serverPort';
-      case 'udp':
-        return udpServer.isNotEmpty ? udpServer : '$serverIp:$serverPort';
-      case 'v2ray':
-        return _v2rayEndpoint();
+  Future<ClientSession?> restoreSavedSession() async {
+    final prefs = await SharedPreferences.getInstance();
+    final codeRaw = prefs.getString(_prefCodeJson);
+    final deviceRaw = prefs.getString(_prefDeviceJson);
+    final serversRaw = prefs.getString(_prefServersJson);
+    final isDemo = prefs.getBool(_prefIsDemo) ?? false;
+
+    if (codeRaw == null || deviceRaw == null || serversRaw == null) {
+      return null;
     }
-    return '$serverIp:$serverPort';
+
+    try {
+      final code = ActivationCode.fromJson(
+        Map<String, dynamic>.from(jsonDecode(codeRaw) as Map),
+      );
+      final device = DeviceRecord.fromJson(
+        Map<String, dynamic>.from(jsonDecode(deviceRaw) as Map),
+      );
+      final serverList = (jsonDecode(serversRaw) as List)
+          .map((e) => VpnServer.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList();
+
+      return ClientSession(
+        code: code,
+        device: device,
+        servers: serverList,
+        isDemo: isDemo,
+      );
+    } catch (_) {
+      return null;
+    }
   }
-}
 
-class DeviceRecord {
-  final String? id;
-  final String deviceId;
-  final String nom;
-  final String codesId;
-  final String? serverId;
-  final DateTime? lastSeen;
-  final double dataUsedGb;
-  final bool bloque;
-
-  const DeviceRecord({
-    this.id,
-    required this.deviceId,
-    required this.nom,
-    required this.codesId,
-    this.serverId,
-    this.lastSeen,
-    required this.dataUsedGb,
-    required this.bloque,
-  });
-
-  factory DeviceRecord.fromJson(Map<String, dynamic> json) {
-    return DeviceRecord(
-      id: json['id']?.toString(),
-      deviceId: (json['device_id'] ?? '').toString(),
-      nom: (json['nom'] ?? 'Appareil Mobile').toString(),
-      codesId: (json['codes_id'] ?? '').toString(),
-      serverId: json['server_id']?.toString(),
-      lastSeen: json['last_seen'] != null
-          ? DateTime.tryParse(json['last_seen'].toString())
-          : null,
-      dataUsedGb:
-          double.tryParse((json['data_used_gb'] ?? '0').toString()) ?? 0.0,
-      bloque: json['bloque'] == true,
+  Future<void> saveSession(ClientSession session) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_prefCodeJson, jsonEncode(session.code.toJson()));
+    await prefs.setString(_prefDeviceJson, jsonEncode(session.device.toJson()));
+    await prefs.setString(
+      _prefServersJson,
+      jsonEncode(session.servers.map((s) => s.toJson()).toList()),
     );
+    await prefs.setBool(_prefIsDemo, session.isDemo);
   }
 
-  Map<String, dynamic> toJson() => {
-        if (id != null) 'id': id,
-        'device_id': deviceId,
-        'nom': nom,
-        'codes_id': codesId,
-        'server_id': serverId,
-        'last_seen': lastSeen?.toIso8601String(),
-        'data_used_gb': dataUsedGb,
-        'bloque': bloque,
-      };
+  Future<void> clearSession() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_prefCodeJson);
+    await prefs.remove(_prefDeviceJson);
+    await prefs.remove(_prefServersJson);
+    await prefs.remove(_prefIsDemo);
+  }
 
-  DeviceRecord copyWith({
-    String? serverId,
-    DateTime? lastSeen,
-    double? dataUsedGb,
-    bool? bloque,
-  }) {
-    return DeviceRecord(
-      id: id,
+  Future<ClientSession> activateCode(String rawCode) async {
+    final normalized = rawCode.trim().toUpperCase();
+    if (normalized.isEmpty) {
+      throw const SupabaseException('Veuillez saisir un code d\'activation.');
+    }
+
+    final deviceId = await getOrCreateDeviceId();
+
+    if (normalized == demoCode) {
+      final demoSession = _buildDemoSession(deviceId);
+      await saveSession(demoSession);
+      return demoSession;
+    }
+
+    final codeUri = Uri.parse(
+      '$supabaseUrl/rest/v1/codes?code=eq.${Uri.encodeComponent(normalized)}&select=*',
+    );
+
+    final http.Response codeResp;
+    try {
+      codeResp = await _client
+          .get(codeUri, headers: _headers)
+          .timeout(const Duration(seconds: 15));
+    } catch (_) {
+      throw const SupabaseException(
+        'Impossible de joindre le serveur Supabase. Vérifiez votre connexion internet.',
+      );
+    }
+
+    if (codeResp.statusCode < 200 || codeResp.statusCode >= 300) {
+      throw SupabaseException(
+        'Erreur Supabase (${codeResp.statusCode}) lors de la vérification du code. ${_shortBody(codeResp.body)}',
+      );
+    }
+
+    final codeRows = jsonDecode(codeResp.body) as List;
+    if (codeRows.isEmpty) {
+      throw const SupabaseException('Code d\'activation introuvable.');
+    }
+
+    final code = ActivationCode.fromJson(
+      Map<String, dynamic>.from(codeRows.first as Map),
+    );
+
+    if (!code.actif) {
+      throw const SupabaseException(
+        'Ce code d\'activation a été désactivé par l\'administrateur.',
+      );
+    }
+
+    // ✅ Vérification PAUSE
+    if (code.isPaused) {
+      throw const SupabaseException(
+        'Votre compte est en pause. Contactez le support.',
+      );
+    }
+
+    if (code.isExpired) {
+      throw const SupabaseException('Ce code d\'activation est expiré.');
+    }
+
+    final usedByOtherDevice = code.isUsed &&
+        code.deviceActivatedId != null &&
+        code.deviceActivatedId!.isNotEmpty &&
+        code.deviceActivatedId != deviceId;
+
+    if (usedByOtherDevice) {
+      throw const SupabaseException(
+        'Ce code est déjà activé sur un autre appareil.',
+      );
+    }
+
+    if (!code.isUsed || code.deviceActivatedId != deviceId) {
+      final patchCodeUri = Uri.parse(
+        '$supabaseUrl/rest/v1/codes?id=eq.${Uri.encodeComponent(code.id)}',
+      );
+      final patchResp = await _client
+          .patch(
+            patchCodeUri,
+            headers: _headers,
+            body: jsonEncode({
+              'is_used': true,
+              'device_activated_id': deviceId,
+            }),
+          )
+          .timeout(const Duration(seconds: 15));
+
+      if (patchResp.statusCode < 200 || patchResp.statusCode >= 300) {
+        throw const SupabaseException(
+          'Échec de liaison du code à cet appareil.',
+        );
+      }
+    }
+
+    final updatedCode = ActivationCode(
+      id: code.id,
+      code: code.code,
+      nom: code.nom,
+      configs: code.configs,
+      actif: code.actif,
+      isUsed: true,
+      isPaused: code.isPaused,
+      deviceActivatedId: deviceId,
+      expiresAt: code.expiresAt,
+    );
+
+    final device = await _upsertDevice(
       deviceId: deviceId,
-      nom: nom,
-      codesId: codesId,
-      serverId: serverId ?? this.serverId,
-      lastSeen: lastSeen ?? this.lastSeen,
-      dataUsedGb: dataUsedGb ?? this.dataUsedGb,
-      bloque: bloque ?? this.bloque,
+      codeId: updatedCode.id,
+    );
+
+    if (device.bloque) {
+      throw const SupabaseException(
+        'Cet appareil est bloqué par l\'administrateur.',
+      );
+    }
+
+    final servers = await _fetchServersForCode(updatedCode);
+    if (servers.isEmpty) {
+      throw const SupabaseException(
+        'Aucun serveur VPN n\'est associé à ce code.',
+      );
+    }
+
+    final session = ClientSession(
+      code: updatedCode,
+      device: device,
+      servers: servers,
+      isDemo: false,
+    );
+    await saveSession(session);
+    return session;
+  }
+
+  Future<DeviceRecord> _upsertDevice({
+    required String deviceId,
+    required String codeId,
+  }) async {
+    final getUri = Uri.parse(
+      '$supabaseUrl/rest/v1/devices?device_id=eq.${Uri.encodeComponent(deviceId)}&select=*',
+    );
+    final getResp = await _client
+        .get(getUri, headers: _headers)
+        .timeout(const Duration(seconds: 15));
+
+    if (getResp.statusCode >= 200 && getResp.statusCode < 300) {
+      final rows = jsonDecode(getResp.body) as List;
+      if (rows.isNotEmpty) {
+        final existing = DeviceRecord.fromJson(
+          Map<String, dynamic>.from(rows.first as Map),
+        );
+        final patchUri = Uri.parse(
+          '$supabaseUrl/rest/v1/devices?device_id=eq.${Uri.encodeComponent(deviceId)}',
+        );
+        final patchResp = await _client.patch(
+          patchUri,
+          headers: _headers,
+          body: jsonEncode({
+            'code_id': codeId,
+            'last_seen': DateTime.now().toUtc().toIso8601String(),
+          }),
+        );
+        if (patchResp.statusCode >= 200 && patchResp.statusCode < 300) {
+          final patchedRows = jsonDecode(patchResp.body) as List;
+          if (patchedRows.isNotEmpty) {
+            return DeviceRecord.fromJson(
+              Map<String, dynamic>.from(patchedRows.first as Map),
+            );
+          }
+        }
+        return existing;
+      }
+    }
+
+    final insertUri = Uri.parse('$supabaseUrl/rest/v1/devices');
+    final insertResp = await _client
+        .post(
+          insertUri,
+          headers: _headers,
+          body: jsonEncode({
+            'device_id': deviceId,
+            'nom': _getDeviceDisplayName(),
+            'code_id': codeId,
+            'last_seen': DateTime.now().toUtc().toIso8601String(),
+            'data_used_gb': 0.0,
+            'bloque': false,
+          }),
+        )
+        .timeout(const Duration(seconds: 15));
+
+    if (insertResp.statusCode >= 200 && insertResp.statusCode < 300) {
+      final rows = jsonDecode(insertResp.body) as List;
+      if (rows.isNotEmpty) {
+        return DeviceRecord.fromJson(
+          Map<String, dynamic>.from(rows.first as Map),
+        );
+      }
+    }
+
+    return DeviceRecord(
+      deviceId: deviceId,
+      nom: _getDeviceDisplayName(),
+      codeId: codeId,
+      lastSeen: DateTime.now().toUtc(),
+      dataUsedGb: 0.0,
+      bloque: false,
     );
   }
-}
 
-class ClientSession {
-  final ActivationCode code;
-  final DeviceRecord device;
-  final List<VpnServer> servers;
-  final bool isDemo;
+  Future<List<VpnServer>> _fetchServersForCode(ActivationCode code) async {
+    final ids = code.configs
+        .map((c) => c.serverId.trim())
+        .where((id) => id.isNotEmpty)
+        .toSet()
+        .toList();
 
-  const ClientSession({
-    required this.code,
-    required this.device,
-    required this.servers,
-    this.isDemo = false,
-  });
+    if (ids.isEmpty) {
+      return [];
+    }
 
-  ClientSession copyWith({
-    ActivationCode? code,
-    DeviceRecord? device,
-    List<VpnServer>? servers,
-  }) {
+    final joined = ids.join(',');
+    final uri = Uri.parse(
+      '$supabaseUrl/rest/v1/servers?id=in.($joined)&select=*',
+    );
+
+    final resp = await _client
+        .get(uri, headers: _headers)
+        .timeout(const Duration(seconds: 15));
+
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      throw SupabaseException(
+        'Erreur lors de la récupération des serveurs (${resp.statusCode}).',
+      );
+    }
+
+    final rows = jsonDecode(resp.body) as List;
+    return rows
+        .map((e) => VpnServer.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList();
+  }
+
+  Future<ClientSession> refreshSession(ClientSession current) async {
+    if (current.isDemo) return current;
+
+    final codeUri = Uri.parse(
+      '$supabaseUrl/rest/v1/codes?id=eq.${Uri.encodeComponent(current.code.id)}&select=*',
+    );
+    ActivationCode latestCode = current.code;
+
+    final codeResp = await _client
+        .get(codeUri, headers: _headers)
+        .timeout(const Duration(seconds: 12));
+
+    if (codeResp.statusCode >= 200 && codeResp.statusCode < 300) {
+      final rows = jsonDecode(codeResp.body) as List;
+      if (rows.isNotEmpty) {
+        latestCode = ActivationCode.fromJson(
+          Map<String, dynamic>.from(rows.first as Map),
+        );
+      }
+    }
+
+    final servers = await _fetchServersForCode(latestCode);
+
+    final deviceUri = Uri.parse(
+      '$supabaseUrl/rest/v1/devices?device_id=eq.${Uri.encodeComponent(current.device.deviceId)}&select=*',
+    );
+
+    DeviceRecord latestDevice = current.device;
+    final devResp = await _client
+        .get(deviceUri, headers: _headers)
+        .timeout(const Duration(seconds: 12));
+    if (devResp.statusCode >= 200 && devResp.statusCode < 300) {
+      final rows = jsonDecode(devResp.body) as List;
+      if (rows.isNotEmpty) {
+        latestDevice = DeviceRecord.fromJson(
+          Map<String, dynamic>.from(rows.first as Map),
+        );
+      }
+    }
+
+    final updated = current.copyWith(
+      code: latestCode,
+      servers: servers,
+      device: latestDevice,
+    );
+    await saveSession(updated);
+    return updated;
+  }
+
+  Future<DeviceRecord> syncDeviceUsage({
+    required ClientSession session,
+    required double dataUsedGb,
+    String? serverId,
+  }) async {
+    final now = DateTime.now().toUtc();
+    if (session.isDemo) {
+      final updatedDevice = session.device.copyWith(
+        lastSeen: now,
+        dataUsedGb: dataUsedGb,
+        serverId: serverId,
+      );
+      await saveSession(session.copyWith(device: updatedDevice));
+      return updatedDevice;
+    }
+
+    final patchUri = Uri.parse(
+      '$supabaseUrl/rest/v1/devices?device_id=eq.${Uri.encodeComponent(session.device.deviceId)}',
+    );
+
+    final payload = <String, dynamic>{
+      'last_seen': now.toIso8601String(),
+      'data_used_gb': double.parse(dataUsedGb.toStringAsFixed(4)),
+      if (serverId != null) 'server_id': serverId,
+    };
+
+    final resp = await _client
+        .patch(patchUri, headers: _headers, body: jsonEncode(payload))
+        .timeout(const Duration(seconds: 12));
+
+    if (resp.statusCode >= 200 && resp.statusCode < 300) {
+      final rows = jsonDecode(resp.body) as List;
+      if (rows.isNotEmpty) {
+        final updatedDevice = DeviceRecord.fromJson(
+          Map<String, dynamic>.from(rows.first as Map),
+        );
+        await saveSession(session.copyWith(device: updatedDevice));
+        return updatedDevice;
+      }
+    }
+
+    return session.device.copyWith(
+      lastSeen: now,
+      dataUsedGb: dataUsedGb,
+      serverId: serverId,
+    );
+  }
+
+  ClientSession _buildDemoSession(String deviceId) {
+    final expiry = DateTime.now().add(const Duration(days: 30));
+    final code = ActivationCode(
+      id: 'demo-code-01',
+      code: demoCode,
+      nom: 'Pass VIP Multi-Protocoles',
+      actif: true,
+      isUsed: true,
+      isPaused: false,
+      deviceActivatedId: deviceId,
+      expiresAt: expiry,
+      configs: [
+        ServerConfigQuota(
+          serverId: '1',
+          jours: 30,
+          quotaGo: 50,
+          expiresAt: expiry,
+        ),
+      ],
+    );
+
+    final device = DeviceRecord(
+      id: 'demo-device-01',
+      deviceId: deviceId,
+      nom: _getDeviceDisplayName(),
+      codeId: code.id,
+      lastSeen: DateTime.now().toUtc(),
+      dataUsedGb: 1.42,
+      bloque: false,
+    );
+
+    const servers = [
+      VpnServer(
+        id: '1',
+        nom: 'Paris Premium WS',
+        type: 'V2Ray',
+        data: {
+          'Flag': '🇫🇷',
+          'ServerIP': 'fr1.tchiroma.net',
+          'ServerPort': '443',
+          'wsHost': 'cdn-fr.tchiroma.net',
+          'wsPort': '443',
+          'wsPath': '/tchiroma-ws',
+          'SNI': 'cdn-fr.tchiroma.net',
+          'ServerUser': 'b8f4e2a1-9c12-4d34-9b10-tchiroma0001',
+        },
+      ),
+    ];
+
     return ClientSession(
-      code: code ?? this.code,
-      device: device ?? this.device,
-      servers: servers ?? this.servers,
-      isDemo: isDemo,
+      code: code,
+      device: device,
+      servers: servers,
+      isDemo: true,
     );
-  }
-}
-
-enum VpnTunnelStatus {
-  disconnected,
-  connecting,
-  connected,
-  disconnecting,
-  killSwitchTriggered,
-  error,
-}
-
-class VpnLiveStats {
-  final int pingMs;
-  final double downloadKbps;
-  final double uploadKbps;
-  final int sessionBytes;
-  final Duration duration;
-
-  const VpnLiveStats({
-    this.pingMs = 0,
-    this.downloadKbps = 0,
-    this.uploadKbps = 0,
-    this.sessionBytes = 0,
-    this.duration = Duration.zero,
-  });
-
-  String get formattedDuration {
-    final hours = duration.inHours.toString().padLeft(2, '0');
-    final minutes = (duration.inMinutes % 60).toString().padLeft(2, '0');
-    final seconds = (duration.inSeconds % 60).toString().padLeft(2, '0');
-    return '$hours:$minutes:$seconds';
-  }
-
-  static String formatSpeed(double kbps) {
-    if (kbps >= 1024) {
-      return '${(kbps / 1024).toStringAsFixed(2)} Mo/s';
-    }
-    return '${kbps.toStringAsFixed(0)} Ko/s';
-  }
-}
-
-enum SyncStatus {
-  ok,
-  notFound,
-  usedElsewhere,
-  blocked,
-  disabled,
-  expired,
-  quota,
-  noServer,
-  deleted,
-  unbound,
-  unknown,
-}
-
-SyncStatus syncStatusFromString(String raw) {
-  switch (raw) {
-    case 'ok':
-      return SyncStatus.ok;
-    case 'not_found':
-      return SyncStatus.notFound;
-    case 'used_elsewhere':
-      return SyncStatus.usedElsewhere;
-    case 'blocked':
-      return SyncStatus.blocked;
-    case 'disabled':
-      return SyncStatus.disabled;
-    case 'expired':
-      return SyncStatus.expired;
-    case 'quota':
-      return SyncStatus.quota;
-    case 'no_server':
-      return SyncStatus.noServer;
-    case 'deleted':
-      return SyncStatus.deleted;
-    case 'unbound':
-      return SyncStatus.unbound;
-  }
-  return SyncStatus.unknown;
-}
-
-class SyncResult {
-  final SyncStatus status;
-  final ClientSession? session;
-
-  const SyncResult(this.status, [this.session]);
-
-  bool get isOk => status == SyncStatus.ok;
-
-  /// L'accès a été retiré : l'appli doit revenir à l'écran d'activation.
-  bool get isRevoked =>
-      status == SyncStatus.deleted || status == SyncStatus.unbound;
-
-  String get message {
-    switch (status) {
-      case SyncStatus.ok:
-        return '';
-      case SyncStatus.notFound:
-        return 'Code d\'activation introuvable.';
-      case SyncStatus.usedElsewhere:
-        return 'Ce code est déjà activé sur un autre appareil.';
-      case SyncStatus.blocked:
-        return 'Appareil bloqué par l\'administrateur.';
-      case SyncStatus.disabled:
-        return 'Ce code a été désactivé par l\'administrateur.';
-      case SyncStatus.expired:
-        return 'Votre abonnement est expiré.';
-      case SyncStatus.quota:
-        return 'Quota de données épuisé.';
-      case SyncStatus.noServer:
-        return 'Aucun serveur VPN n\'est associé à ce code.';
-      case SyncStatus.deleted:
-        return 'Ce code ou cet appareil a été supprimé par l\'administrateur.';
-      case SyncStatus.unbound:
-        return 'Ce code a été réinitialisé ou activé sur un autre appareil.';
-      case SyncStatus.unknown:
-        return 'Réponse inattendue du serveur.';
-    }
   }
 }
