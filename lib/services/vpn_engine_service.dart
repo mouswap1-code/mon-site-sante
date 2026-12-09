@@ -415,7 +415,24 @@ class VpnEngineService extends ChangeNotifier {
 
     try {
       // Vérification fraîche auprès du panel avant d'ouvrir le tunnel
-      final ok = await _refreshAccess();
+      bool ok;
+      try {
+        ok = await _refreshAccess();
+      } on SupabaseException catch (e) {
+        // Pas d'internet (forfait épuisé) : on autorise la connexion avec la
+        // dernière situation connue. Le panel sera synchronisé plus tard.
+        if (!e.message.startsWith('Impossible de joindre')) rethrow;
+        final cur = _session;
+        if (cur == null) return;
+        if (cur.code.isExpired) {
+          _status = VpnTunnelStatus.error;
+          _errorMessage = 'Votre code a expiré.';
+          notifyListeners();
+          return;
+        }
+        _syncError = e.message;
+        ok = true;
+      }
       if (_session == null) return; // accès retiré : retour à l'activation
 
       if (!ok) {
