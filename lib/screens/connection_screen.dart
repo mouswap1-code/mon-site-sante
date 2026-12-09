@@ -222,7 +222,7 @@ class ConnectionScreen extends StatelessWidget {
                 const SizedBox(height: 16),
                 Row(
                   children: [
-                    _statCard('Ping', '${stats.pingMs} ms', Icons.speed_rounded),
+                    _statCard('Ping', stats.pingMs > 0 ? '${stats.pingMs} ms' : '—', Icons.speed_rounded),
                     const SizedBox(width: 12),
                     _statCard('Durée', stats.formattedDuration,
                         Icons.timer_outlined),
