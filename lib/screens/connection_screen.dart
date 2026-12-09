@@ -168,7 +168,7 @@ class ConnectionScreen extends StatelessWidget {
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              '${server.type.toUpperCase()} · ${server.endpointSummary}',
+                              '${server.typeLabel} · ${server.endpointSummary}',
                               style: const TextStyle(
                                 fontSize: 12,
                                 color: TchiromaColors.textSecondary,
