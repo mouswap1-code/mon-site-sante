@@ -150,6 +150,108 @@ class _ServersScreenState extends State<ServersScreen> {
     }
   }
 
+  Widget _infoRow(IconData icon, String label, String value) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Row(
+        children: [
+          Icon(icon, size: 17, color: TchiromaColors.textSecondary),
+          const SizedBox(width: 8),
+          Text(
+            '$label : ',
+            style: const TextStyle(
+              fontSize: 13,
+              color: TchiromaColors.textSecondary,
+            ),
+          ),
+          Expanded(
+            child: Text(
+              value,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: TchiromaColors.textPrimary,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _serverTile(ClientSession session, VpnServer server) {
+    final quota = session.code.quotaForServer(server.id);
+    final selected = widget.vpnEngine.selectedServer?.id == server.id;
+    final quotaText = (quota == null || quota.quotaGo <= 0)
+        ? 'Illimité'
+        : '${quota.quotaGo.toStringAsFixed(0)} Go';
+
+    return GlassCard(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(16),
+      borderColor: selected ? TchiromaColors.accentCyan : null,
+      onTap: () {
+        widget.vpnEngine.selectServer(server);
+        widget.onSelectServer();
+      },
+      child: Row(
+        children: [
+          Text(server.flag, style: const TextStyle(fontSize: 30)),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  server.nom,
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                    color: TchiromaColors.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  server.endpointSummary,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: TchiromaColors.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    StatusBadge(
+                      label: server.type.toUpperCase(),
+                      showDot: false,
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      'Quota : $quotaText',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: TchiromaColors.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            tooltip: 'Voir la configuration',
+            icon: const Icon(
+              Icons.code_rounded,
+              color: TchiromaColors.textSecondary,
+            ),
+            onPressed: () => _showGeneratedConfigPreview(server),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
@@ -171,9 +273,106 @@ class _ServersScreenState extends State<ServersScreen> {
               onRefresh: _refresh,
               color: TchiromaColors.accentCyan,
               child: ListView(
+                physics: const AlwaysScrollableScrollPhysics(),
                 padding: const EdgeInsets.fromLTRB(20, 14, 20, 28),
                 children: [
                   Row(
                     children: [
                       const TchiromaShieldLogo(size: 38),
-                      const SizedBox(width:
+                      const SizedBox(width: 12),
+                      const Expanded(
+                        child: Text(
+                          'TCHIROMA VPN',
+                          style: TextStyle(
+                            fontSize: 20,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 1.2,
+                            color: TchiromaColors.textPrimary,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Changer de code',
+                        icon: const Icon(
+                          Icons.logout_rounded,
+                          color: TchiromaColors.textSecondary,
+                        ),
+                        onPressed: _confirmLogout,
+                      ),
+                    ],
+                  ),
+                  if (_isRefreshing) ...[
+                    const SizedBox(height: 10),
+                    const LinearProgressIndicator(
+                      color: TchiromaColors.accentCyan,
+                      backgroundColor: TchiromaColors.surfaceDark,
+                    ),
+                  ],
+                  const SizedBox(height: 20),
+                  GlassCard(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                session.code.nom,
+                                style: const TextStyle(
+                                  fontSize: 17,
+                                  fontWeight: FontWeight.w700,
+                                  color: TchiromaColors.textPrimary,
+                                ),
+                              ),
+                            ),
+                            StatusBadge(
+                              label: session.isDemo ? 'Démo' : 'Actif',
+                              variant: session.isDemo
+                                  ? BadgeVariant.warning
+                                  : BadgeVariant.success,
+                            ),
+                          ],
+                        ),
+                        _infoRow(Icons.event_rounded, 'Expiration', expiryText),
+                        _infoRow(
+                          Icons.data_usage_rounded,
+                          'Données utilisées',
+                          '${session.device.dataUsedGb.toStringAsFixed(2)} Go',
+                        ),
+                        _infoRow(
+                          Icons.smartphone_rounded,
+                          'Appareil',
+                          session.device.deviceId,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 22),
+                  const Text(
+                    'Serveurs disponibles',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                      color: TchiromaColors.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  const Text(
+                    'Touchez un serveur pour continuer. Tirez vers le bas pour actualiser.',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: TchiromaColors.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  for (final server in session.servers)
+                    _serverTile(session, server),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
