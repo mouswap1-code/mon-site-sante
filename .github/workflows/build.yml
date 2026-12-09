@@ -65,6 +65,20 @@ jobs:
           t = re.sub(r"minSdk(Version)?\s*=?\s*(flutter\.minSdkVersion|\d+)", "minSdk = 24" if kts else "minSdkVersion 24", t, count=1)
           abi = 'ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }' if kts else "ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }"
           t = t.replace("defaultConfig {", "defaultConfig {\n        " + abi, 1)
+          # Utilise le NDK deja installe sur la machine GitHub (evite un telechargement qui echoue)
+          ver = ""
+          sp = os.path.join(os.environ.get("ANDROID_NDK_HOME", ""), "source.properties")
+          if os.path.exists(sp):
+              for line in open(sp):
+                  if line.startswith("Pkg.Revision"):
+                      ver = line.split("=", 1)[1].strip()
+          if ver:
+              print("NDK utilise :", ver)
+              line = 'ndkVersion = "%s"' % ver if kts else "ndkVersion '%s'" % ver
+              if re.search(r"^\s*ndkVersion", t, re.M):
+                  t = re.sub(r"^(\s*)ndkVersion[^\n]*", lambda m: m.group(1) + line, t, count=1, flags=re.M)
+              else:
+                  t = t.replace("android {", "android {\n    " + line, 1)
           i = t.index("buildTypes {")
           off = 'isMinifyEnabled = false\n            isShrinkResources = false' if kts else 'minifyEnabled false\n            shrinkResources false'
           t = t[:i] + t[i:].replace("release {", "release {\n            " + off, 1)
