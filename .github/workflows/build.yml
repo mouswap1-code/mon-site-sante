@@ -94,6 +94,7 @@ jobs:
           cd "$RUNNER_TEMP/hev"
           echo 'include $(call all-subdir-makefiles)' > jni/Android.mk
           git clone --recursive --depth 1 https://github.com/heiher/hev-socks5-tunnel jni/hev-socks5-tunnel
+          echo "Table JNI de hev (doit correspondre a TProxyService.kt) :"; grep -n "TProxy" jni/hev-socks5-tunnel/src/hev-jni.c || true
           "$ANDROID_NDK_HOME/ndk-build" NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk APP_ABI="arm64-v8a armeabi-v7a" APP_PLATFORM=android-24 NDK_LIBS_OUT="$GITHUB_WORKSPACE/android/app/src/main/jniLibs" APP_CFLAGS="-O3 -DPKGNAME=com/tchiroma/vpn -DCLSNAME=TProxyService"
           ls -R "$GITHUB_WORKSPACE/android/app/src/main/jniLibs"
       - name: Appliquer l'icone FlutterForge
