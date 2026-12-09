@@ -1,5 +1,119 @@
 import 'dart:convert';
 
+// Pays africains : nom (sans accents ni espaces) -> code ISO à 2 lettres.
+const Map<String, String> _africanCountryCodes = {
+  'algerie': 'DZ',
+  'algeria': 'DZ',
+  'angola': 'AO',
+  'benin': 'BJ',
+  'botswana': 'BW',
+  'burkinafaso': 'BF',
+  'burundi': 'BI',
+  'capvert': 'CV',
+  'caboverde': 'CV',
+  'capeverde': 'CV',
+  'cameroun': 'CM',
+  'cameroon': 'CM',
+  'centrafrique': 'CF',
+  'republiquecentrafricaine': 'CF',
+  'centralafricanrepublic': 'CF',
+  'tchad': 'TD',
+  'chad': 'TD',
+  'comores': 'KM',
+  'comoros': 'KM',
+  'congo': 'CG',
+  'congobrazzaville': 'CG',
+  'republiqueducongo': 'CG',
+  'republicofthecongo': 'CG',
+  'rdcongo': 'CD',
+  'rdc': 'CD',
+  'congokinshasa': 'CD',
+  'drcongo': 'CD',
+  'democraticrepublicofthecongo': 'CD',
+  'republiquedemocratiqueducongo': 'CD',
+  'cotedivoire': 'CI',
+  'ivorycoast': 'CI',
+  'djibouti': 'DJ',
+  'egypte': 'EG',
+  'egypt': 'EG',
+  'guineeequatoriale': 'GQ',
+  'equatorialguinea': 'GQ',
+  'erythree': 'ER',
+  'eritrea': 'ER',
+  'eswatini': 'SZ',
+  'swaziland': 'SZ',
+  'ethiopie': 'ET',
+  'ethiopia': 'ET',
+  'gabon': 'GA',
+  'gambie': 'GM',
+  'gambia': 'GM',
+  'ghana': 'GH',
+  'guinee': 'GN',
+  'guinea': 'GN',
+  'guineebissau': 'GW',
+  'guineabissau': 'GW',
+  'kenya': 'KE',
+  'lesotho': 'LS',
+  'liberia': 'LR',
+  'libye': 'LY',
+  'libya': 'LY',
+  'madagascar': 'MG',
+  'malawi': 'MW',
+  'mali': 'ML',
+  'mauritanie': 'MR',
+  'mauritania': 'MR',
+  'maurice': 'MU',
+  'mauritius': 'MU',
+  'maroc': 'MA',
+  'morocco': 'MA',
+  'mozambique': 'MZ',
+  'namibie': 'NA',
+  'namibia': 'NA',
+  'niger': 'NE',
+  'nigeria': 'NG',
+  'rwanda': 'RW',
+  'saotomeetprincipe': 'ST',
+  'saotomeandprincipe': 'ST',
+  'senegal': 'SN',
+  'seychelles': 'SC',
+  'sierraleone': 'SL',
+  'somalie': 'SO',
+  'somalia': 'SO',
+  'afriquedusud': 'ZA',
+  'southafrica': 'ZA',
+  'soudandusud': 'SS',
+  'southsudan': 'SS',
+  'soudan': 'SD',
+  'sudan': 'SD',
+  'tanzanie': 'TZ',
+  'tanzania': 'TZ',
+  'togo': 'TG',
+  'tunisie': 'TN',
+  'tunisia': 'TN',
+  'ouganda': 'UG',
+  'uganda': 'UG',
+  'zambie': 'ZM',
+  'zambia': 'ZM',
+  'zimbabwe': 'ZW',
+};
+
+String _normalizeCountryName(String input) {
+  const from = 'àáâãäçèéêëìíîïñòóôõöùúûü';
+  const to = 'aaaaaceeeeiiiinooooouuuu';
+  final buf = StringBuffer();
+  for (final ch in input.toLowerCase().split('')) {
+    final i = from.indexOf(ch);
+    buf.write(i >= 0 ? to[i] : ch);
+  }
+  return buf.toString().replaceAll(RegExp(r'[^a-z]'), '');
+}
+
+String _codeToFlagEmoji(String code) {
+  return String.fromCharCodes(
+    code.toUpperCase().codeUnits.map((c) => 0x1F1E6 + c - 0x41),
+  );
+}
+
 class ServerConfigQuota {
   final String serverId;
   final int jours;
@@ -153,15 +267,33 @@ class VpnServer {
       };
 
   String get flag {
-    final f = (data['Flag'] ?? data['flag'] ?? '').toString().trim();
-    return f.isEmpty ? '🌐' : f;
+    final f = (data['Flag'] ??
+            data['flag'] ??
+            data['Country'] ??
+            data['country'] ??
+            data['Pays'] ??
+            data['pays'] ??
+            '')
+        .toString()
+        .trim();
+    if (f.isEmpty) return '🌐';
+    // Code pays à 2 lettres (ex. "Cm", "FR", "SN") -> emoji drapeau
+    if (RegExp(r'^[A-Za-z]{2}$').hasMatch(f)) {
+      return _codeToFlagEmoji(f);
+    }
+    // Nom de pays africain (ex. "Cameroun", "Côte d'Ivoire")
+    final code = _africanCountryCodes[_normalizeCountryName(f)];
+    if (code != null) return _codeToFlagEmoji(code);
+    return f;
   }
 
   String get serverIp =>
       (data['ServerIP'] ?? data['host'] ?? '0.0.0.0').toString();
 
-  String get serverPort =>
-      (data['ServerPort'] ?? data['port'] ?? '443').toString();
+  String get serverPort {
+    final p = (data['ServerPort'] ?? data['port'] ?? '').toString().trim();
+    return p.isEmpty ? '443' : p;
+  }
 
   String get sslPort => (data['SSLPort'] ?? '443').toString();
 
@@ -179,7 +311,10 @@ class VpnServer {
 
   String get wsHost => (data['wsHost'] ?? '').toString();
 
-  String get wsPort => (data['wsPort'] ?? '80').toString();
+  String get wsPort {
+    final p = (data['wsPort'] ?? '').toString().trim();
+    return p.isEmpty ? '80' : p;
+  }
 
   String get wsPath => (data['wsPath'] ?? '/').toString();
 
