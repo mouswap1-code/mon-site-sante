@@ -49,6 +49,14 @@ class MainActivity : FlutterActivity() {
                     }
                     "getStats" -> result.success(VpnState.snapshot())
                     "lastCrash" -> result.success(CrashReporter.takeReport())
+                    "deviceModel" -> {
+                        // Marque + modèle du téléphone, ex. « Tecno KI5k »
+                        val brand = (android.os.Build.MANUFACTURER ?: "").trim()
+                        val model = (android.os.Build.MODEL ?: "").trim()
+                        val name = if (brand.isNotEmpty() && !model.lowercase().startsWith(brand.lowercase()))
+                            "${brand.replaceFirstChar { it.uppercase() }} $model" else model.replaceFirstChar { it.uppercase() }
+                        result.success(name.ifEmpty { "Téléphone Android" })
+                    }
                     "httpPost" -> {
                         // Requête Supabase envoyée À TRAVERS le tunnel quand le VPN est actif
                         // (l'appli elle-même est exclue du VPN).
