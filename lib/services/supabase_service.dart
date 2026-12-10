@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -27,6 +28,15 @@ class SupabaseService {
   static const String _prefDeviceJson = 'tchiroma_saved_device';
   static const String _prefServersJson = 'tchiroma_saved_servers';
   static const String _prefIsDemo = 'tchiroma_is_demo';
+  static const String _prefPendingActivation = 'kamer_pending_activation';
+
+  /// Même secret que dans supabase_5_cle_hors_ligne.sql (signature des clés).
+  static const String _offlineKeySecret = 'fb8965298b49fb83b9df5d5e9e2a12369c2ad2296bf2d59dd2ec1a7c8d74c29d';
+
+  /// Validité d'une clé hors ligne après sa création dans le panel.
+  static const Duration offlineKeyLifetime = Duration(days: 7);
+
+  static bool isOfflineKey(String s) => s.trim().startsWith('KMR1.');
 
   final http.Client _client;
 
@@ -86,6 +96,7 @@ class SupabaseService {
     final deviceRaw = prefs.getString(_prefDeviceJson);
     final serversRaw = prefs.getString(_prefServersJson);
     final isDemo = prefs.getBool(_prefIsDemo) ?? false;
+    final pending = prefs.getBool(_prefPendingActivation) ?? false;
 
     if (codeRaw == null || deviceRaw == null || serversRaw == null) {
       return null;
@@ -107,6 +118,7 @@ class SupabaseService {
         device: device,
         servers: serverList,
         isDemo: isDemo,
+        pendingActivation: pending,
       );
     } catch (_) {
       return null;
@@ -122,6 +134,7 @@ class SupabaseService {
       jsonEncode(session.servers.map((s) => s.toJson()).toList()),
     );
     await prefs.setBool(_prefIsDemo, session.isDemo);
+    await prefs.setBool(_prefPendingActivation, session.pendingActivation);
   }
 
   Future<void> clearSession() async {
@@ -130,6 +143,7 @@ class SupabaseService {
     await prefs.remove(_prefDeviceJson);
     await prefs.remove(_prefServersJson);
     await prefs.remove(_prefIsDemo);
+    await prefs.remove(_prefPendingActivation);
   }
 
   Future<Map<String, dynamic>> _rpc(
@@ -201,7 +215,68 @@ class SupabaseService {
     return SyncResult(status, session);
   }
 
+  /// Activation SANS internet avec la clé signée fournie par le panel.
+  /// Le panel confirmera ensuite l'activation (première connexion VPN).
+  Future<ClientSession> importOfflineKey(String rawKey) async {
+    final parts = rawKey.trim().replaceAll(RegExp(r'\s'), '').split('.');
+    if (parts.length != 3 || parts[0] != 'KMR1') {
+      throw const SupabaseException('Clé hors ligne invalide.');
+    }
+    final b64 = parts[1];
+    final expected = Hmac(sha256, utf8.encode(_offlineKeySecret)).convert(utf8.encode(b64)).toString();
+    if (expected != parts[2].toLowerCase()) {
+      throw const SupabaseException('Clé hors ligne invalide ou modifiée.');
+    }
+
+    final Map<String, dynamic> data;
+    try {
+      data = Map<String, dynamic>.from(
+        jsonDecode(utf8.decode(base64.decode(base64.normalize(b64)))) as Map,
+      );
+    } catch (_) {
+      throw const SupabaseException('Clé hors ligne illisible.');
+    }
+
+    final iat = DateTime.fromMillisecondsSinceEpoch(((data['iat'] as num?) ?? 0).toInt() * 1000);
+    if (DateTime.now().difference(iat) > offlineKeyLifetime) {
+      throw const SupabaseException(
+        'Cette clé hors ligne a expiré. Demandez une nouvelle clé à votre revendeur.',
+      );
+    }
+
+    final code = ActivationCode.fromJson(Map<String, dynamic>.from(data['code'] as Map));
+    if (!code.actif) {
+      throw const SupabaseException('Ce code est désactivé.');
+    }
+    if (code.isExpired) {
+      throw const SupabaseException('Ce code a expiré.');
+    }
+    final servers = ((data['servers'] as List?) ?? const [])
+        .map((e) => VpnServer.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList();
+    if (servers.isEmpty) {
+      throw const SupabaseException('Aucun serveur VPN n\'est associé à ce code.');
+    }
+
+    final deviceId = await getOrCreateDeviceId();
+    final session = ClientSession(
+      code: code,
+      device: DeviceRecord(
+        deviceId: deviceId,
+        nom: _getDeviceDisplayName(),
+        codesId: code.id,
+        dataUsedGb: 0,
+        bloque: false,
+      ),
+      servers: servers,
+      pendingActivation: true,
+    );
+    await saveSession(session);
+    return session;
+  }
+
   Future<ClientSession> activateCode(String rawCode) async {
+    if (isOfflineKey(rawCode)) return importOfflineKey(rawCode);
     final normalized = rawCode.trim().toUpperCase();
     if (normalized.isEmpty) {
       throw const SupabaseException('Veuillez saisir un code d\'activation.');
