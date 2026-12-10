@@ -96,6 +96,10 @@ class _ServersScreenState extends State<ServersScreen> {
       badge = suspended ? 'Suspendu' : 'Expiré';
       badgeColor = Kv.red;
       badgeBg = const Color(0x2EE5484D);
+    } else if (session.code.isTest) {
+      badge = 'Essai gratuit';
+      badgeColor = Kv.goldText;
+      badgeBg = const Color(0x2EE2B04F);
     } else if (session.isDemo) {
       badge = 'Démo';
       badgeColor = Kv.orange;
@@ -106,7 +110,8 @@ class _ServersScreenState extends State<ServersScreen> {
       badgeBg = const Color(0x241FBF7A);
     }
 
-    final fmt = DateFormat('dd/MM/yyyy');
+    // Un essai peut durer quelques heures : on affiche aussi l'heure.
+    final fmt = DateFormat(session.code.isTest ? 'dd/MM HH:mm' : 'dd/MM/yyyy');
     final exp = session.device.expiresAt;
     final expText = exp == null
         ? 'Illimitée'
@@ -175,7 +180,7 @@ class _ServersScreenState extends State<ServersScreen> {
           const SizedBox(height: 14),
           Row(
             children: [
-              tile('Expiration appareil', expText, session.device.isExpired ? Kv.red : Kv.goldLight),
+              tile(session.code.isTest ? 'Fin de l\'essai' : 'Expiration appareil', expText, session.device.isExpired ? Kv.red : Kv.goldLight),
               const SizedBox(width: 8),
               tile('Données utilisées', Kv.go(session.device.dataUsedGb), Kv.text),
             ],
