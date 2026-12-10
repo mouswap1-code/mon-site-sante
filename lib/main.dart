@@ -8,6 +8,7 @@ import 'screens/servers_screen.dart';
 import 'models/vpn_models.dart';
 import 'services/supabase_service.dart';
 import 'services/vpn_engine_service.dart';
+import 'theme/kamer_design.dart';
 import 'theme/tchiroma_theme.dart';
 
 void main() {
@@ -187,21 +188,25 @@ class _SplashViewState extends State<SplashView>
                 opacity: fade,
                 child: ScaleTransition(
                   scale: Tween<double>(begin: 0.85, end: 1).animate(fade),
-                  child: const Column(
+                  child: Column(
                     children: [
-                      TchiromaShieldLogo(size: 120),
-                      SizedBox(height: 22),
-                      Text(
-                        AppInfo.name,
-                        style: TextStyle(
-                          fontSize: 30,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: 2,
-                          color: TchiromaColors.textPrimary,
+                      // Blason avec halo doré (comme la maquette « Logo »)
+                      Container(
+                        width: 260,
+                        height: 230,
+                        alignment: Alignment.center,
+                        decoration: const BoxDecoration(
+                          gradient: RadialGradient(
+                            radius: 0.55,
+                            colors: [Color(0x59F0BE5A), Color(0x00F0BE5A)],
+                          ),
                         ),
+                        child: const KvLogo(width: 150),
                       ),
-                      SizedBox(height: 8),
-                      Text(
+                      const SizedBox(height: 22),
+                      KvGoldText(AppInfo.name, style: Kv.c(32, ls: 4)),
+                      const SizedBox(height: 8),
+                      const Text(
                         'Internet rapide et sécurisé',
                         style: TextStyle(
                           fontSize: 14,
