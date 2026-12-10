@@ -6,6 +6,7 @@ import '../config/app_info.dart';
 import '../models/vpn_models.dart';
 import '../services/supabase_service.dart';
 import '../services/vpn_engine_service.dart';
+import '../theme/kamer_design.dart';
 import '../theme/tchiroma_theme.dart';
 import '../widgets/quota_bar.dart';
 import '../widgets/social_buttons.dart';
@@ -292,12 +293,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                         onPressed: () => Navigator.of(context).pop(),
                       ),
                       const SizedBox(width: 4),
-                      const Expanded(
-                        child: Text(
-                          'Mon profil',
-                          style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
-                        ),
-                      ),
+                      Expanded(child: KvGoldText('MON PROFIL', style: Kv.c(20, ls: 1.5))),
                       IconButton(
                         tooltip: 'Actualiser',
                         onPressed: _refreshing ? null : _refresh,
@@ -327,7 +323,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           ),
                           child: Text(
                             initial,
-                            style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w800, color: Colors.white),
+                            style: Kv.c(26, color: TchiromaColors.ink, ls: 0),
                           ),
                         ),
                         const SizedBox(width: 16),
@@ -336,8 +332,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                session.code.nom,
-                                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+                                session.code.nom.toUpperCase(),
+                                style: Kv.c(18, ls: 1),
                               ),
                               const SizedBox(height: 4),
                               Text(
