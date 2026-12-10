@@ -4,7 +4,9 @@ import 'package:intl/intl.dart';
 import '../models/vpn_models.dart';
 import '../services/supabase_service.dart';
 import '../services/vpn_engine_service.dart';
+import '../config/app_info.dart';
 import '../theme/tchiroma_theme.dart';
+import 'profile_screen.dart';
 import '../widgets/quota_bar.dart';
 
 class ServersScreen extends StatefulWidget {
@@ -45,36 +47,16 @@ class _ServersScreenState extends State<ServersScreen> {
     }
   }
 
-  Future<void> _confirmLogout() async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: TchiromaColors.surfaceDark,
-        title: const Text('Changer de code ?'),
-        content: const Text(
-          'La connexion VPN active sera fermée et ce code sera retiré de l\'application.',
+  void _openProfile() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ProfileScreen(
+          supabaseService: widget.supabaseService,
+          vpnEngine: widget.vpnEngine,
+          onLoggedOut: widget.onDeactivate,
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Annuler'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text(
-              'Confirmer',
-              style: TextStyle(color: TchiromaColors.danger),
-            ),
-          ),
-        ],
       ),
     );
-    if (ok == true) {
-      await widget.vpnEngine.disconnect();
-      await widget.supabaseService.clearSession();
-      widget.vpnEngine.setSession(null);
-      widget.onDeactivate();
-    }
   }
 
   Widget _infoRow(IconData icon, String label, String value) {
@@ -202,7 +184,7 @@ class _ServersScreenState extends State<ServersScreen> {
                       const SizedBox(width: 12),
                       const Expanded(
                         child: Text(
-                          'TCHIROMA VPN',
+                          AppInfo.name,
                           style: TextStyle(
                             fontSize: 20,
                             fontWeight: FontWeight.w800,
@@ -211,13 +193,22 @@ class _ServersScreenState extends State<ServersScreen> {
                           ),
                         ),
                       ),
-                      IconButton(
-                        tooltip: 'Changer de code',
-                        icon: const Icon(
-                          Icons.logout_rounded,
-                          color: TchiromaColors.textSecondary,
+                      InkWell(
+                        customBorder: const CircleBorder(),
+                        onTap: _openProfile,
+                        child: Container(
+                          width: 42,
+                          height: 42,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: TchiromaColors.glassFillStrong,
+                            border: Border.all(color: TchiromaColors.accentCyan, width: 1.4),
+                          ),
+                          child: const Icon(
+                            Icons.person_rounded,
+                            color: TchiromaColors.accentCyan,
+                          ),
                         ),
-                        onPressed: _confirmLogout,
                       ),
                     ],
                   ),
