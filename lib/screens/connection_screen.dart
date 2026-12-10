@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../models/vpn_models.dart';
 import '../services/vpn_engine_service.dart';
 import '../theme/tchiroma_theme.dart';
+import '../widgets/quota_bar.dart';
 
 class ConnectionScreen extends StatelessWidget {
   final VpnEngineService vpnEngine;
@@ -151,6 +152,7 @@ class ConnectionScreen extends StatelessWidget {
                 const SizedBox(height: 18),
                 GlassCard(
                   child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(server.flag, style: const TextStyle(fontSize: 30)),
                       const SizedBox(width: 14),
@@ -167,13 +169,14 @@ class ConnectionScreen extends StatelessWidget {
                               ),
                             ),
                             const SizedBox(height: 4),
-                            Text(
-                              '${server.typeLabel} · ${server.endpointSummary}',
-                              style: const TextStyle(
-                                fontSize: 12,
-                                color: TchiromaColors.textSecondary,
+                            const SizedBox(height: 6),
+                            StatusBadge(label: server.typeLabel, showDot: false),
+                            if (vpnEngine.session != null) ...[
+                              const SizedBox(height: 10),
+                              QuotaBar(
+                                state: vpnEngine.session!.quotaState(server.id),
                               ),
-                            ),
+                            ],
                           ],
                         ),
                       ),
