@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'config/app_info.dart';
 import 'screens/activation_screen.dart';
 import 'screens/connection_screen.dart';
+import 'screens/profile_screen.dart';
 import 'screens/servers_screen.dart';
 import 'models/vpn_models.dart';
 import 'services/supabase_service.dart';
@@ -52,10 +53,10 @@ class _RootScreenState extends State<_RootScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _restore() async {
-    // Court écran de démarrage (le texte est déjà sur l'écran natif).
+    // L'écran de démarrage reste affiché au moins 1,5 s.
     final results = await Future.wait<dynamic>([
       _supabase.restoreSavedSession(),
-      Future<void>.delayed(const Duration(milliseconds: 700)),
+      Future<void>.delayed(const Duration(milliseconds: 1500)),
     ]);
     final saved = results[0] as ClientSession?;
     if (!mounted) return;
@@ -121,6 +122,15 @@ class _RootScreenState extends State<_RootScreen> with WidgetsBindingObserver {
         body = ConnectionScreen(
           vpnEngine: _engine,
           onBack: () => setState(() => _stage = _Stage.servers),
+          onOpenProfile: () => Navigator.of(context).push(
+            MaterialPageRoute<void>(
+              builder: (_) => ProfileScreen(
+                supabaseService: _supabase,
+                vpnEngine: _engine,
+                onLoggedOut: () => setState(() => _stage = _Stage.activation),
+              ),
+            ),
+          ),
         );
         break;
     }
