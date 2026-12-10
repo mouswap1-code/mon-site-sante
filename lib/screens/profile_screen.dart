@@ -151,7 +151,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
                         onPressed: () async {
                           final clip = await Clipboard.getData('text/plain');
                           if (clip?.text != null) {
-                            ctrl.text = clip!.text!.trim().toUpperCase();
+                            final t = clip!.text!.trim();
+                            ctrl.text = t.startsWith('KMR1.') ? t : t.toUpperCase();
                           }
                         },
                       ),
