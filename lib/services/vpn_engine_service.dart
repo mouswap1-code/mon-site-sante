@@ -21,7 +21,7 @@ class VpnEngineService extends ChangeNotifier {
   VpnServer? _selectedServer;
   VpnTunnelStatus _status = VpnTunnelStatus.disconnected;
   VpnLiveStats _stats = const VpnLiveStats();
-  bool _killSwitchEnabled = true;
+  bool _killSwitchEnabled = false;
   bool _usingNativeEngine = false;
   String? _errorMessage;
   String _generatedConfig = '';
