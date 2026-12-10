@@ -18,6 +18,46 @@ import kotlin.concurrent.thread
  * UDP : seul le DNS (port 53) est relayé (en DNS-over-TCP via SSH).
  */
 class Socks5Server(private val ssh: SshTunnel, private val port: Int) {
+    /** Octets réellement transportés (sans les paquets UDP abandonnés). */
+    val upBytes = java.util.concurrent.atomic.AtomicLong(0)
+    val downBytes = java.util.concurrent.atomic.AtomicLong(0)
+
+    /** Compte ce que JSch écrit vers l'appli (sens téléchargement). */
+    private class CountingOut(out: OutputStream, private val n: java.util.concurrent.atomic.AtomicLong) :
+        java.io.FilterOutputStream(out) {
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            out.write(b, off, len)
+            n.addAndGet(len.toLong())
+        }
+        override fun write(b: Int) {
+            out.write(b)
+            n.incrementAndGet()
+        }
+    }
+
+    companion object {
+        // Fenêtre de réception SSH par connexion : 128 Ko par défaut dans JSch,
+        // ce qui plafonne chaque téléchargement sur réseau mobile. On passe à 4 Mo.
+        private const val WINDOW = 4 * 1024 * 1024
+        private const val PACKET = 32 * 1024
+
+        fun enlargeWindow(ch: com.jcraft.jsch.Channel) {
+            try {
+                val k = com.jcraft.jsch.Channel::class.java
+                for ((name, v) in listOf(
+                    "setLocalWindowSizeMax" to WINDOW,
+                    "setLocalWindowSize" to WINDOW,
+                    "setLocalPacketSize" to PACKET,
+                )) {
+                    val m = k.getDeclaredMethod(name, Integer.TYPE)
+                    m.isAccessible = true
+                    m.invoke(ch, v)
+                }
+            } catch (_: Throwable) {
+                // version de JSch différente : on garde les valeurs par défaut
+            }
+        }
+    }
     private var server: ServerSocket? = null
     private val pool = Executors.newCachedThreadPool()
     private val loopback: InetAddress = InetAddress.getByName("127.0.0.1")
@@ -89,16 +129,17 @@ class Socks5Server(private val ssh: SshTunnel, private val port: Int) {
         val ch = ssh.session.openChannel("direct-tcpip") as ChannelDirectTCPIP
         ch.setHost(host)
         ch.setPort(p)
+        enlargeWindow(ch)
         // Sens serveur -> appli : JSch écrit directement dans la socket (pas de tube intermédiaire).
         // Quand le serveur ferme, JSch ferme aussi la socket (sinon l'appli attendrait pour rien).
-        ch.setOutputStream(o, false)
+        ch.setOutputStream(CountingOut(o, downBytes), false)
         val cout = ch.outputStream
         try {
             ch.connect(15000)
         } catch (e: Throwable) {
             return
         }
-        try { copy(i, cout) } catch (_: Throwable) {}
+        try { copy(i, cout, upBytes) } catch (_: Throwable) {}
         try { cout.close() } catch (_: Throwable) {}
         // Laisse finir la réception (demi-fermeture) au plus 20 s.
         val end = System.currentTimeMillis() + 20000
@@ -108,13 +149,14 @@ class Socks5Server(private val ssh: SshTunnel, private val port: Int) {
         try { ch.disconnect() } catch (_: Throwable) {}
     }
 
-    private fun copy(a: InputStream, b: OutputStream) {
-        val buf = ByteArray(32768)
+    private fun copy(a: InputStream, b: OutputStream, count: java.util.concurrent.atomic.AtomicLong? = null) {
+        val buf = ByteArray(65536)
         while (true) {
             val n = a.read(buf)
             if (n < 0) break
             b.write(buf, 0, n)
             b.flush()
+            count?.addAndGet(n.toLong())
         }
     }
 
@@ -173,6 +215,8 @@ class Socks5Server(private val ssh: SshTunnel, private val port: Int) {
             }
         }
         val ans = dnsQuery(host, q) ?: return null
+        upBytes.addAndGet(q.size.toLong())
+        downBytes.addAndGet(ans.size.toLong())
         if (ans.size >= 12 && (ans[3].toInt() and 0x0f) == 0) {
             if (dnsCache.size > 2000) dnsCache.clear()
             dnsCache[key] = DnsEntry(ans, now + 120_000)
