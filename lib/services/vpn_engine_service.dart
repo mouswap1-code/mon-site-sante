@@ -372,6 +372,7 @@ class VpnEngineService extends ChangeNotifier {
   Future<bool> _refreshAccess({double delta = 0, String? serverId}) async {
     final s = _session;
     if (s == null) return false;
+    if (s.pendingActivation) return _confirmOfflineActivation(s);
 
     final result = await _supabaseService.syncSession(
       s,
@@ -383,6 +384,34 @@ class VpnEngineService extends ChangeNotifier {
     _lastSyncAt = DateTime.now();
     await _applySync(result);
     return result.isOk;
+  }
+
+  /// Code activé hors ligne : on l'enregistre maintenant auprès du panel
+  /// (liaison à cet appareil). Erreur réseau = on réessaiera plus tard.
+  Future<bool> _confirmOfflineActivation(ClientSession s) async {
+    try {
+      final fresh = await _supabaseService.activateCode(s.code.code);
+      if (_session == null) return false;
+      _lastSyncAt = DateTime.now();
+      _syncStatus = SyncStatus.ok;
+      _accessMessage = null;
+      final previousId = _selectedServer?.id;
+      _session = _withPending(fresh);
+      if (fresh.servers.isNotEmpty) {
+        _selectedServer = fresh.servers.firstWhere(
+          (x) => x.id == previousId,
+          orElse: () => fresh.servers.first,
+        );
+        _generatedConfig = generateServerConfig(_selectedServer!);
+      }
+      notifyListeners();
+      return true;
+    } on SupabaseException catch (e) {
+      if (e.message.startsWith('Impossible de joindre')) rethrow; // hors ligne
+      // Refus du panel (code déjà utilisé, supprimé, bloqué...) : accès retiré.
+      await _revoke(e.message);
+      return false;
+    }
   }
 
   Future<void> _applySync(SyncResult result) async {
@@ -470,6 +499,11 @@ class VpnEngineService extends ChangeNotifier {
     notifyListeners();
 
     try {
+      // Activation hors ligne à confirmer d'abord (sinon la conso ne peut pas être envoyée).
+      if (_session?.pendingActivation == true) {
+        await _refreshAccess();
+        if (_session == null || _session!.pendingActivation) return;
+      }
       final pending = Map<String, double>.from(_pendingGb)
         ..removeWhere((_, v) => v <= 0);
       if (pending.isEmpty) {
