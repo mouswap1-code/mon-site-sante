@@ -48,6 +48,17 @@ class MainActivity : FlutterActivity() {
                     }
                     "getStats" -> result.success(VpnState.snapshot())
                     "lastCrash" -> result.success(CrashReporter.takeReport())
+                    "openUrl" -> {
+                        val url = call.argument<String>("url") ?: ""
+                        try {
+                            val i = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            startActivity(i)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("URL", "Aucune application pour ouvrir ce lien.", null)
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             }
