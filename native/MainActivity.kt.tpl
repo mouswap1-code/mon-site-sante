@@ -48,6 +48,34 @@ class MainActivity : FlutterActivity() {
                     }
                     "getStats" -> result.success(VpnState.snapshot())
                     "lastCrash" -> result.success(CrashReporter.takeReport())
+                    "httpPost" -> {
+                        // Requête Supabase envoyée À TRAVERS le tunnel quand le VPN est actif
+                        // (l'appli elle-même est exclue du VPN).
+                        val url = call.argument<String>("url") ?: ""
+                        val body = call.argument<String>("body") ?: ""
+                        val headers = call.argument<Map<String, String>>("headers") ?: emptyMap()
+                        Thread {
+                            try {
+                                val proxy = if (VpnState.phase == "running")
+                                    java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", 10808))
+                                else java.net.Proxy.NO_PROXY
+                                val c = java.net.URL(url).openConnection(proxy) as java.net.HttpURLConnection
+                                c.requestMethod = "POST"
+                                c.connectTimeout = 15000
+                                c.readTimeout = 20000
+                                c.doOutput = true
+                                for ((k, v) in headers) c.setRequestProperty(k, v)
+                                c.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                                val code = c.responseCode
+                                val stream = if (code >= 400) c.errorStream else c.inputStream
+                                val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                                c.disconnect()
+                                runOnUiThread { result.success(mapOf("status" to code, "body" to text)) }
+                            } catch (e: Exception) {
+                                runOnUiThread { result.error("NET", e.message ?: "réseau", null) }
+                            }
+                        }.start()
+                    }
                     "openUrl" -> {
                         val url = call.argument<String>("url") ?: ""
                         try {
