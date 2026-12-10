@@ -70,6 +70,14 @@ jobs:
           # Les ABI sont choisies au build avec --split-per-abi (pas d'abiFilters : conflit).
           pk = "packaging { jniLibs { useLegacyPackaging = true } }" if kts else "packagingOptions { jniLibs { useLegacyPackaging true } }"
           t = t.replace("android {", "android {\n    " + pk, 1)
+          # Pas d'analyse "lint" en release : celle d'image_picker plante avec Java 17
+          ln = "lint { checkReleaseBuilds = false; abortOnError = false }" if kts else "lint { checkReleaseBuilds false; abortOnError false }"
+          t = t.replace("android {", "android {\n    " + ln, 1)
+          rg = next(p for p in ("android/build.gradle.kts", "android/build.gradle") if os.path.exists(p))
+          rt = open(rg).read()
+          if "lintVital" not in rt:
+              rt += '\n// KAMER VPN : desactive lintVital (bug lint + Java 17 dans les plugins)\nsubprojects {\n    tasks.configureEach {\n        if (name.startsWith("lintVital")) { enabled = false }\n    }\n}\n'
+              open(rg, "w").write(rt)
           # Utilise le NDK deja installe sur la machine GitHub (evite un telechargement qui echoue)
           ver = ""
           sp = os.path.join(os.environ.get("ANDROID_NDK_HOME", ""), "source.properties")
