@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/vpn_models.dart';
 import 'supabase_service.dart';
@@ -42,7 +43,55 @@ class VpnEngineService extends ChangeNotifier {
   Timer? _statsTimer;
   Timer? _pollTimer;
 
-  VpnEngineService(this._supabaseService);
+  VpnEngineService(this._supabaseService) {
+    // Quand le VPN est actif, les requêtes vers le panel passent par le tunnel.
+    _supabaseService.tunnelActive = () => _status == VpnTunnelStatus.connected;
+  }
+
+  // ---- Conso pas encore envoyée : ajoutée à l'affichage et gardée sur le téléphone ----
+  static const String _prefPending = 'kamer_pending_gb';
+  int _ticksSinceSave = 0;
+
+  ClientSession _withPending(ClientSession s) {
+    final pending = Map<String, double>.from(_pendingGb)..removeWhere((_, v) => v <= 0);
+    if (pending.isEmpty) return s;
+    final usage = Map<String, double>.from(s.device.serverUsage);
+    var total = s.device.dataUsedGb;
+    pending.forEach((k, v) {
+      usage[k] = (usage[k] ?? 0) + v;
+      total += v;
+    });
+    return s.copyWith(device: s.device.copyWith(dataUsedGb: total, serverUsage: usage));
+  }
+
+  Future<void> _savePending() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final codeId = _session?.code.id;
+      if (codeId == null || _pendingGb.isEmpty) {
+        await prefs.remove(_prefPending);
+      } else {
+        await prefs.setString(_prefPending, jsonEncode({'code': codeId, 'pending': _pendingGb}));
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _loadPending() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_prefPending);
+      final s = _session;
+      if (raw == null || s == null) return;
+      final m = jsonDecode(raw) as Map;
+      if (m['code']?.toString() != s.code.id.toString()) return;
+      (m['pending'] as Map).forEach((k, v) {
+        final d = double.tryParse(v.toString()) ?? 0;
+        if (d > 0) _pendingGb[k.toString()] = (_pendingGb[k.toString()] ?? 0) + d;
+      });
+      _session = _withPending(s);
+      notifyListeners();
+    } catch (_) {}
+  }
 
   ClientSession? get session => _session;
   VpnServer? get selectedServer => _selectedServer;
@@ -76,11 +125,14 @@ class VpnEngineService extends ChangeNotifier {
 
   void setSession(ClientSession? newSession) {
     // Nouveau code : la conso en attente de l'ancien code ne doit pas lui être comptée.
-    if (newSession == null || _session?.code.id != newSession.code.id) {
+    final firstLoad = _session == null && newSession != null;
+    if (newSession == null || (_session != null && _session!.code.id != newSession.code.id)) {
       _pendingGb.clear();
       _activeServerId = null;
+      _savePending();
     }
     _session = newSession;
+    if (firstLoad) _loadPending();
     if (newSession != null && newSession.servers.isNotEmpty) {
       if (_selectedServer == null ||
           !newSession.servers.any((s) => s.id == _selectedServer!.id)) {
@@ -344,7 +396,7 @@ class VpnEngineService extends ChangeNotifier {
     final previousId = _selectedServer?.id;
     final fresh = result.session;
     if (fresh != null) {
-      _session = fresh;
+      _session = _withPending(fresh);
       if (fresh.servers.isNotEmpty) {
         _selectedServer = fresh.servers.firstWhere(
           (s) => s.id == previousId,
@@ -425,14 +477,19 @@ class VpnEngineService extends ChangeNotifier {
       } else {
         // Une synchro par serveur consommé : chaque quota reçoit sa propre conso.
         for (final e in pending.entries) {
-          await _refreshAccess(delta: e.value, serverId: e.key);
-          if (_session == null) break;
           final left = (_pendingGb[e.key] ?? 0) - e.value;
-          if (left <= 0) {
+          if (left <= 1e-9) {
             _pendingGb.remove(e.key);
           } else {
             _pendingGb[e.key] = left;
           }
+          try {
+            await _refreshAccess(delta: e.value, serverId: e.key);
+          } catch (_) {
+            _pendingGb[e.key] = (_pendingGb[e.key] ?? 0) + e.value; // pas envoyé : on le garde
+            rethrow;
+          }
+          if (_session == null) break;
         }
       }
     } on SupabaseException catch (e) {
@@ -441,6 +498,7 @@ class VpnEngineService extends ChangeNotifier {
       _syncError = e.toString();
     } finally {
       _isSyncing = false;
+      _savePending();
       notifyListeners();
     }
   }
@@ -597,6 +655,10 @@ class VpnEngineService extends ChangeNotifier {
           final addedGb = (dTx + dRx) / (1024 * 1024 * 1024);
           if (addedGb > 0) {
             _pendingGb[sid] = (_pendingGb[sid] ?? 0) + addedGb;
+            if (++_ticksSinceSave >= 10) {
+              _ticksSinceSave = 0;
+              _savePending();
+            }
             final usage = Map<String, double>.from(currentSession.device.serverUsage);
             usage[sid] = (usage[sid] ?? 0) + addedGb;
             _session = currentSession.copyWith(
