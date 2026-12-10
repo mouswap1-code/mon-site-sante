@@ -1,7 +1,13 @@
 package com.tchiroma.vpn
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.VpnService
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import org.json.JSONObject
 import java.io.File
@@ -33,6 +39,7 @@ class TchiromaVpnService : VpnService() {
             return START_NOT_STICKY
         }
         instance = this
+        goForeground("Connexion en cours…")
         val my = ++gen
         VpnState.reset("starting")
         Thread {
@@ -72,6 +79,7 @@ class TchiromaVpnService : VpnService() {
             establishTun()
             if (!alive(my)) return
             VpnState.phase = "running"
+            goForeground("Connecté")
             CrashReporter.step("tunnel actif (trafic en cours)")
             monitor(my)
         } catch (e: Throwable) {
@@ -141,8 +149,61 @@ class TchiromaVpnService : VpnService() {
                 VpnState.tx = st[1]
                 VpnState.rx = st[3]
             }
-            if (ssh != null && ssh?.isAlive == false) { fail("Connexion SSH perdue.", my); return }
+            val t = ssh
+            if (t != null && !t.isAlive) {
+                // Reconnexion automatique sans couper le VPN.
+                if (!reconnectSsh(t, my)) { fail("Connexion SSH perdue (reconnexion impossible).", my); return }
+            }
             if (xray != null && xray?.isRunning == false) { fail("Le moteur Xray s'est arrêté.", my); return }
+        }
+    }
+
+    private fun reconnectSsh(t: SshTunnel, my: Int): Boolean {
+        goForeground("Reconnexion…")
+        for (i in 1..4) {
+            if (!alive(my)) return false
+            try {
+                t.close()
+                t.connect()
+                VpnState.pingMs = t.connectMs
+                goForeground("Connecté")
+                return true
+            } catch (_: Throwable) {
+                try { Thread.sleep(1500L * i) } catch (_: InterruptedException) { return false }
+            }
+        }
+        return false
+    }
+
+    /** Service au premier plan : Android ne coupe plus le VPN quand on change d'appli. */
+    private fun goForeground(text: String) {
+        try {
+            val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            val chId = "tchiroma_vpn"
+            if (Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(chId) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(chId, "Tchiroma VPN", NotificationManager.IMPORTANCE_LOW)
+                )
+            }
+            val open = packageManager.getLaunchIntentForPackage(packageName)
+            val pi = if (open != null) PendingIntent.getActivity(
+                this, 0, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            ) else null
+            val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, chId)
+                    else @Suppress("DEPRECATION") Notification.Builder(this)
+            b.setContentTitle("Tchiroma VPN")
+                .setContentText(text)
+                .setSmallIcon(applicationInfo.icon)
+                .setOngoing(true)
+            if (pi != null) b.setContentIntent(pi)
+            val n = b.build()
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+            } else {
+                startForeground(1, n)
+            }
+        } catch (_: Throwable) {
+            // Si Android refuse le premier plan, le VPN fonctionne quand même.
         }
     }
 
