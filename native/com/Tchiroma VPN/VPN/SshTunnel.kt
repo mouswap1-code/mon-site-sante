@@ -110,6 +110,9 @@ class PayloadProxy(
     override fun connect(sf: SocketFactory?, host: String?, port: Int, timeout: Int) {
         val raw = Socket()
         raw.tcpNoDelay = true
+        // Tampons plus grands = meilleur débit en téléchargement / streaming.
+        try { raw.receiveBufferSize = 2 * 1024 * 1024 } catch (_: Throwable) {}
+        try { raw.sendBufferSize = 512 * 1024 } catch (_: Throwable) {}
         raw.connect(InetSocketAddress(connectHost, connectPort), 12000)
         var sock: Socket = raw
         if (tls) {
