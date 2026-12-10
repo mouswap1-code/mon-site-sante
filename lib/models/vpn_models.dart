@@ -563,11 +563,16 @@ class ClientSession {
   final List<VpnServer> servers;
   final bool isDemo;
 
+  /// Activé hors ligne avec une clé : le panel doit encore confirmer
+  /// (fait automatiquement à la première connexion, à travers le tunnel).
+  final bool pendingActivation;
+
   const ClientSession({
     required this.code,
     required this.device,
     required this.servers,
     this.isDemo = false,
+    this.pendingActivation = false,
   });
 
   ClientSession copyWith({
@@ -580,6 +585,7 @@ class ClientSession {
       device: device ?? this.device,
       servers: servers ?? this.servers,
       isDemo: isDemo,
+      pendingActivation: pendingActivation,
     );
   }
 
