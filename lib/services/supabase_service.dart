@@ -93,6 +93,18 @@ class SupabaseService {
   }
 
   String? _deviceModel;
+  String? _hwId;
+
+  /// Identifiant matériel stable du téléphone (survit à une réinstallation).
+  /// Sert uniquement à la règle « un seul essai par téléphone ».
+  Future<String?> _hardwareId() async {
+    if (_hwId != null) return _hwId;
+    try {
+      final v = await _native.invokeMethod<String>('hardwareId');
+      if (v != null && v.trim().isNotEmpty) _hwId = v.trim();
+    } catch (_) {}
+    return _hwId;
+  }
 
   /// Nom du téléphone envoyé au panel (marque + modèle, ex. « Tecno KI5k »).
   Future<String> _deviceDisplayName() async {
@@ -346,13 +358,21 @@ class SupabaseService {
       return demoSession;
     }
 
-    final result = _parseResult(
-      await _rpc('app_activate', {
-        'p_code': normalized,
-        'p_device_id': deviceId,
-        'p_device_name': await _deviceDisplayName(),
-      }),
-    );
+    final body = <String, dynamic>{
+      'p_code': normalized,
+      'p_device_id': deviceId,
+      'p_device_name': await _deviceDisplayName(),
+    };
+    final hw = await _hardwareId();
+    Map<String, dynamic> reply;
+    try {
+      reply = await _rpc('app_activate', hw == null ? body : {...body, 'p_hw_id': hw});
+    } on SupabaseException catch (e) {
+      // Panel pas encore mis à jour (partie 7 non exécutée) : ancien format.
+      if (hw == null || !e.message.startsWith('Fonction Supabase introuvable')) rethrow;
+      reply = await _rpc('app_activate', body);
+    }
+    final result = _parseResult(reply);
 
     final session = result.session;
     if (!result.isOk || session == null) {
