@@ -457,9 +457,23 @@ class _PowerRingState extends State<_PowerRing> with TickerProviderStateMixin {
                   startAngle: busy ? _spin.value * 2 * math.pi : -math.pi / 2,
                 ),
               ),
+              // Ombre portée du bouton (calque rond séparé : plus de carré visible)
+              IgnorePointer(
+                child: Container(
+                  width: 144,
+                  height: 144,
+                  decoration: const BoxDecoration(
+                    shape: BoxShape.circle,
+                    boxShadow: [
+                      BoxShadow(color: Color(0x99000000), blurRadius: 50, offset: Offset(0, 18)),
+                    ],
+                  ),
+                ),
+              ),
               Material(
                 color: Colors.transparent,
                 shape: const CircleBorder(),
+                clipBehavior: Clip.antiAlias,
                 child: InkWell(
                   customBorder: const CircleBorder(),
                   onTap: busy ? null : widget.onTap,
@@ -474,9 +488,6 @@ class _PowerRingState extends State<_PowerRing> with TickerProviderStateMixin {
                         colors: [Color(0xFF3A2F21), Color(0xFF1B1712)],
                       ),
                       border: Border.all(color: const Color(0x73E2B04F)),
-                      boxShadow: const [
-                        BoxShadow(color: Color(0x99000000), blurRadius: 50, offset: Offset(0, 18)),
-                      ],
                     ),
                     child: Column(
                       mainAxisAlignment: MainAxisAlignment.center,
