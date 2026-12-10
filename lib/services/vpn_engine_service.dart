@@ -52,6 +52,80 @@ class VpnEngineService extends ChangeNotifier {
   static const String _prefPending = 'kamer_pending_gb';
   int _ticksSinceSave = 0;
 
+  // Tunnel en cours (démarré par le service VPN, qui survit à la fermeture de l'appli)
+  int _tunnelStartedAt = 0;
+  static const String _prefCounted = 'kamer_counted_bytes';
+
+  Future<void> _saveCounted() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _prefCounted,
+        jsonEncode({'startedAt': _tunnelStartedAt, 'tx': _lastTx, 'rx': _lastRx}),
+      );
+    } catch (_) {}
+  }
+
+  /// À l'ouverture de l'appli : si le VPN tourne encore (appli fermée puis
+  /// rouverte), on le retrouve, et on compte la conso faite pendant la fermeture.
+  Future<void> _attachToRunningTunnel() async {
+    try {
+      final m = await _nativeChannel.invokeMapMethod<String, dynamic>('getStats');
+      final s = _session;
+      if (m == null || s == null || _status == VpnTunnelStatus.connected) return;
+
+      final startedAt = (m['startedAt'] as num?)?.toInt() ?? 0;
+      final tx = (m['tx'] as num?)?.toInt() ?? 0;
+      final rx = (m['rx'] as num?)?.toInt() ?? 0;
+      final sid = m['serverId']?.toString();
+
+      // Octets déjà comptés pour ce tunnel avant la fermeture de l'appli
+      var countedTx = 0, countedRx = 0;
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final raw = prefs.getString(_prefCounted);
+        if (raw != null) {
+          final c = jsonDecode(raw) as Map;
+          if ((c['startedAt'] as num?)?.toInt() == startedAt) {
+            countedTx = (c['tx'] as num?)?.toInt() ?? 0;
+            countedRx = (c['rx'] as num?)?.toInt() ?? 0;
+          }
+        }
+      } catch (_) {}
+
+      if (sid != null && startedAt > 0) {
+        final missed = ((tx - countedTx).clamp(0, 1 << 50) + (rx - countedRx).clamp(0, 1 << 50)) /
+            (1024 * 1024 * 1024);
+        if (missed > 0) {
+          _pendingGb[sid] = (_pendingGb[sid] ?? 0) + missed;
+          final usage = Map<String, double>.from(s.device.serverUsage);
+          usage[sid] = (usage[sid] ?? 0) + missed;
+          _session = s.copyWith(
+            device: s.device.copyWith(dataUsedGb: s.device.dataUsedGb + missed, serverUsage: usage),
+          );
+          _savePending();
+        }
+      }
+      _tunnelStartedAt = startedAt;
+      _lastTx = tx;
+      _lastRx = rx;
+      _saveCounted();
+
+      if (m['phase'] == 'running') {
+        if (sid != null) {
+          for (final x in _session!.servers) {
+            if (x.id == sid) _selectedServer = x;
+          }
+        }
+        _activeServerId = sid ?? _selectedServer?.id;
+        _usingNativeEngine = true;
+        _status = VpnTunnelStatus.connected;
+        _startTimers();
+      }
+      notifyListeners();
+    } catch (_) {}
+  }
+
   ClientSession _withPending(ClientSession s) {
     final pending = Map<String, double>.from(_pendingGb)..removeWhere((_, v) => v <= 0);
     if (pending.isEmpty) return s;
@@ -157,6 +231,7 @@ class VpnEngineService extends ChangeNotifier {
       if (!_crashChecked) {
         _crashChecked = true;
         _checkLastCrash();
+        Future<void>.delayed(const Duration(milliseconds: 400), _attachToRunningTunnel);
       }
     }
     notifyListeners();
@@ -619,7 +694,13 @@ class VpnEngineService extends ChangeNotifier {
       try {
         await _nativeChannel.invokeMethod<bool>('startVpn', {
           'serverName': server.nom,
-          'cfg': jsonEncode(native),
+          'cfg': jsonEncode({
+            ...native,
+            'serverId': server.id,
+            // Garde-fous appliqués par le service même si l'appli est fermée
+            'bytesLimit': qs.unlimited ? 0 : (qs.remainingGo * 1024 * 1024 * 1024).round(),
+            'expiresAtMs': _limitDate(_session!, qs)?.millisecondsSinceEpoch ?? 0,
+          }),
         });
       } on PlatformException catch (e) {
         _status = VpnTunnelStatus.error;
@@ -636,6 +717,7 @@ class VpnEngineService extends ChangeNotifier {
 
       _usingNativeEngine = true;
       _activeServerId = server.id;
+      _tunnelStartedAt = 0;
       _lastTx = 0;
       _lastRx = 0;
       _status = VpnTunnelStatus.connected;
@@ -670,6 +752,8 @@ class VpnEngineService extends ChangeNotifier {
 
         final tx = (m['tx'] as num?)?.toInt() ?? 0;
         final rx = (m['rx'] as num?)?.toInt() ?? 0;
+        final startedAt = (m['startedAt'] as num?)?.toInt() ?? 0;
+        if (startedAt > 0 && startedAt != _tunnelStartedAt) _tunnelStartedAt = startedAt;
         final dTx = tx >= _lastTx ? tx - _lastTx : 0;
         final dRx = rx >= _lastRx ? rx - _lastRx : 0;
         _lastTx = tx;
@@ -680,7 +764,9 @@ class VpnEngineService extends ChangeNotifier {
           downloadKbps: dRx * 8 / 1000,
           uploadKbps: dTx * 8 / 1000,
           sessionBytes: tx + rx,
-          duration: _stats.duration + const Duration(seconds: 1),
+          duration: _tunnelStartedAt > 0
+              ? DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(_tunnelStartedAt))
+              : _stats.duration + const Duration(seconds: 1),
         );
 
         final currentSession = _session;
@@ -691,6 +777,7 @@ class VpnEngineService extends ChangeNotifier {
             _pendingGb[sid] = (_pendingGb[sid] ?? 0) + addedGb;
             if (++_ticksSinceSave >= 10) {
               _ticksSinceSave = 0;
+              _saveCounted();
               _savePending();
             }
             final usage = Map<String, double>.from(currentSession.device.serverUsage);
@@ -722,6 +809,18 @@ class VpnEngineService extends ChangeNotifier {
   }
 
   int _port(String v, int def) => int.tryParse(v.trim()) ?? def;
+
+  /// Première date qui coupe l'accès : serveur, appareil ou code.
+  DateTime? _limitDate(ClientSession s, ServerQuotaState q) {
+    final dates = <DateTime>[
+      if (q.expiresAt != null) q.expiresAt!,
+      if (s.device.expiresAt != null) s.device.expiresAt!,
+      if (s.code.effectiveExpiry != null) s.code.effectiveExpiry!,
+    ];
+    if (dates.isEmpty) return null;
+    dates.sort();
+    return dates.first;
+  }
 
   /// Configuration envoyée au moteur natif, ou null si le protocole
   /// n'est pas encore pris en charge.
