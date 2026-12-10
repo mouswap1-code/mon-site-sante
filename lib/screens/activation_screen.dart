@@ -93,12 +93,21 @@ class _ActivationScreenState extends State<ActivationScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      floatingActionButtonLocation: FloatingActionButtonLocation.centerFloat,
-      floatingActionButton: const SocialFloatingButtons(),
+      extendBody: true,
+      bottomNavigationBar: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.only(top: 10, bottom: 14),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: const [SocialFloatingButtons()],
+          ),
+        ),
+      ),
       body: TchiromaBackground(
         child: Center(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(22, 24, 22, 150),
+            padding: const EdgeInsets.fromLTRB(22, 24, 22, 24),
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 440),
               child: Column(
@@ -124,18 +133,22 @@ class _ActivationScreenState extends State<ActivationScreen> {
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            const Text(
-                              'Activation client',
-                              style: TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w700,
-                                color: TchiromaColors.textPrimary,
+                            const Expanded(
+                              child: Text(
+                                'Activation client',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w700,
+                                  color: TchiromaColors.textPrimary,
+                                ),
                               ),
                             ),
+                            const SizedBox(width: 8),
                             const StatusBadge(
-                              label: 'Connexion sécurisée',
+                              label: 'Sécurisé',
                               variant: BadgeVariant.success,
                             ),
                           ],
@@ -161,7 +174,9 @@ class _ActivationScreenState extends State<ActivationScreen> {
                             color: TchiromaColors.textPrimary,
                           ),
                           decoration: InputDecoration(
-                            hintText: 'TCH-XXXXXXXXXXXX ou clé KMR1.…',
+                            hintText: 'TCH-XXXXXXXXXXXX',
+                            helperText: 'Sans internet ? Collez votre clé hors ligne (KMR1.…)',
+                            helperMaxLines: 2,
                             prefixIcon: const Icon(
                               Icons.vpn_key_rounded,
                               color: TchiromaColors.accentCyan,
@@ -221,7 +236,7 @@ class _ActivationScreenState extends State<ActivationScreen> {
                         ],
                         const SizedBox(height: 20),
                         GradientButton(
-                          label: 'Activer et charger les serveurs',
+                          label: 'Activer mon code',
                           icon: Icons.shield_outlined,
                           isLoading: _isLoading,
                           onPressed: _submitCode,
