@@ -16,7 +16,25 @@ class TchiromaVpnService : VpnService() {
     companion object {
         @Volatile var instance: TchiromaVpnService? = null
         const val SOCKS_PORT = 10808
+        const val ACTION_STOP = "com.tchiroma.vpn.STOP"
+        private const val CFG_FILE = "vpn_cfg.json"
+        private const val STOP_FILE = "vpn_stop"
+
+        /** Demande d'arrêt depuis l'écran (l'écran et le VPN sont dans 2 processus). */
+        fun requestStop(ctx: android.content.Context) {
+            try { File(ctx.filesDir, STOP_FILE).writeText("1") } catch (_: Throwable) {}
+            try { File(ctx.filesDir, CFG_FILE).delete() } catch (_: Throwable) {}
+            try {
+                ctx.startService(Intent(ctx, TchiromaVpnService::class.java).setAction(ACTION_STOP))
+            } catch (_: Throwable) {
+                // appli en arrière-plan : le service lira le fichier d'arrêt dans la seconde
+            }
+        }
     }
+
+    // Garde-fous appliqués même quand l'appli est fermée
+    @Volatile private var bytesLimit = 0L     // 0 = illimité
+    @Volatile private var expiresAtMs = 0L    // 0 = pas de date
 
     private var tun: ParcelFileDescriptor? = null
     private var ssh: SshTunnel? = null
@@ -30,10 +48,26 @@ class TchiromaVpnService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         CrashReporter.install(this)
+        VpnState.init(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val cfg = intent?.getStringExtra("cfg")
+        VpnState.init(this)
+        if (intent?.action == ACTION_STOP) {
+            try { File(filesDir, CFG_FILE).delete() } catch (_: Throwable) {}
+            try { File(filesDir, STOP_FILE).delete() } catch (_: Throwable) {}
+            stopTunnel()
+            return START_NOT_STICKY
+        }
+        var cfg = intent?.getStringExtra("cfg")
+        if (cfg != null) {
+            // Démarrage demandé par l'utilisateur : on garde la config pour un redémarrage auto.
+            try { File(filesDir, CFG_FILE).writeText(cfg) } catch (_: Throwable) {}
+            try { File(filesDir, STOP_FILE).delete() } catch (_: Throwable) {}
+        } else {
+            // Relance par Android (service tué) ou « VPN permanent » : dernière config.
+            cfg = try { File(filesDir, CFG_FILE).takeIf { it.exists() }?.readText() } catch (_: Throwable) { null }
+        }
         if (cfg == null) {
             stopSelf()
             return START_NOT_STICKY
@@ -42,11 +76,12 @@ class TchiromaVpnService : VpnService() {
         goForeground("Connexion en cours…")
         val my = ++gen
         VpnState.reset("starting")
+        val conf = cfg
         Thread {
             cleanup() // jamais sur le thread principal (accès réseau)
-            run(cfg, my)
+            run(conf, my)
         }.also { it.isDaemon = true; it.start() }
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     private fun alive(my: Int) = gen == my
@@ -54,6 +89,12 @@ class TchiromaVpnService : VpnService() {
     private fun run(cfg: String, my: Int) {
         try {
             val j = JSONObject(cfg)
+            VpnState.serverId = j.optString("serverId").ifEmpty { null }
+            bytesLimit = j.optLong("bytesLimit", 0L)
+            expiresAtMs = j.optLong("expiresAtMs", 0L)
+            if (expiresAtMs > 0 && System.currentTimeMillis() >= expiresAtMs) {
+                throw IllegalStateException("L'accès à ce serveur a expiré.")
+            }
             when (j.optString("engine")) {
                 "ssh" -> {
                     CrashReporter.step("connexion au serveur SSH")
@@ -77,6 +118,7 @@ class TchiromaVpnService : VpnService() {
             if (!alive(my)) return
             establishTun()
             if (!alive(my)) return
+            VpnState.startedAt = System.currentTimeMillis()
             VpnState.phase = "running"
             goForeground("Connecté")
             CrashReporter.step("tunnel actif (trafic en cours)")
@@ -156,6 +198,26 @@ class TchiromaVpnService : VpnService() {
             } else if (st != null && st.size >= 4) {
                 VpnState.tx = st[1]
                 VpnState.rx = st[3]
+            }
+            VpnState.save() // + battement de cœur pour l'écran
+
+            // Arrêt demandé par l'écran
+            val stopFile = File(filesDir, STOP_FILE)
+            if (stopFile.exists()) {
+                stopFile.delete()
+                stopTunnel()
+                return
+            }
+            // Garde-fous (l'appli peut être fermée) : quota du serveur et date d'expiration
+            if (bytesLimit > 0 && VpnState.tx + VpnState.rx >= bytesLimit) {
+                try { File(filesDir, CFG_FILE).delete() } catch (_: Throwable) {}
+                fail("Quota épuisé pour ce serveur. Tunnel fermé.", my)
+                return
+            }
+            if (expiresAtMs > 0 && System.currentTimeMillis() >= expiresAtMs) {
+                try { File(filesDir, CFG_FILE).delete() } catch (_: Throwable) {}
+                fail("L'accès à ce serveur a expiré. Tunnel fermé.", my)
+                return
             }
             val t = ssh
             if (t != null && !t.isAlive) {
@@ -253,7 +315,12 @@ class TchiromaVpnService : VpnService() {
             if (pi != null) b.setContentIntent(pi)
             val n = b.build()
             if (Build.VERSION.SDK_INT >= 34) {
-                startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+                try {
+                    startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+                } catch (_: Throwable) {
+                    // Type refusé sur ce téléphone : on essaie le type « usage spécial ».
+                    startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                }
             } else {
                 startForeground(1, n)
             }
@@ -265,6 +332,8 @@ class TchiromaVpnService : VpnService() {
     private fun fail(msg: String, my: Int) {
         if (!alive(my)) return
         gen++
+        // Pas de relance automatique après un échec (évite une boucle).
+        try { File(filesDir, CFG_FILE).delete() } catch (_: Throwable) {}
         VpnState.error = msg
         VpnState.phase = "error"
         cleanup()
@@ -300,8 +369,15 @@ class TchiromaVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        // Un autre VPN a pris la place, ou l'utilisateur a coupé depuis Android.
+        try { File(filesDir, CFG_FILE).delete() } catch (_: Throwable) {}
         stopTunnel()
         super.onRevoke()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Appli fermée depuis les applis récentes : le VPN continue (rien à faire).
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
