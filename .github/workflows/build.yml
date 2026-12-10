@@ -103,6 +103,51 @@ jobs:
       - name: Appliquer l'icone FlutterForge
         run: |
           if [ -d .forge/icon/res ]; then cp -r .forge/icon/res/. android/app/src/main/res/; fi
+          # Icone KAMER VPN (fichiers native/ic_launcher-<densite>.png)
+          for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+            if [ -f "native/ic_launcher-$d.png" ]; then
+              mkdir -p "android/app/src/main/res/mipmap-$d"
+              cp "native/ic_launcher-$d.png" "android/app/src/main/res/mipmap-$d/ic_launcher.png"
+            fi
+          done
+      - name: Nom de l'application et ecran de demarrage
+        run: |
+          python3 - <<'PY3'
+          import os, re, glob
+          res = "android/app/src/main/res"
+          m = "android/app/src/main/AndroidManifest.xml"
+          s = open(m).read()
+          s = re.sub(r'(<application[^>]*?android:label=")[^"]*(")', r'\1KAMER VPN\2', s, count=1)
+          open(m, "w").write(s)
+          bg = """<?xml version="1.0" encoding="utf-8"?>
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item><shape android:shape="rectangle"><solid android:color="#0B1120"/></shape></item>
+              <item><bitmap android:gravity="center" android:src="@mipmap/ic_launcher"/></item>
+          </layer-list>
+          """
+          for d in ("drawable", "drawable-v21"):
+              os.makedirs(os.path.join(res, d), exist_ok=True)
+              open(os.path.join(res, d, "launch_background.xml"), "w").write(bg)
+          # Fond sombre (pas de flash blanc) entre l'ecran natif et Flutter
+          for f in glob.glob(res + "/values*/styles.xml"):
+              t = open(f).read().replace("?android:colorBackground", "#0B1120")
+              open(f, "w").write(t)
+          # Android 12+ : ecran de demarrage systeme sombre
+          os.makedirs(res + "/values-v31", exist_ok=True)
+          open(res + "/values-v31/styles.xml", "w").write("""<?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="LaunchTheme" parent="@android:style/Theme.Black.NoTitleBar">
+                  <item name="android:windowBackground">@drawable/launch_background</item>
+                  <item name="android:windowSplashScreenBackground">#0B1120</item>
+                  <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+              </style>
+              <style name="NormalTheme" parent="@android:style/Theme.Black.NoTitleBar">
+                  <item name="android:windowBackground">#0B1120</item>
+              </style>
+          </resources>
+          """)
+          print(open(m).read()[:400])
+          PY3
       - run: flutter pub get
       - name: Preparer la signature
         if: inputs.build_mode == 'release' && inputs.sign == 'true'
