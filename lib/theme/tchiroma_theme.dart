@@ -1,23 +1,27 @@
 import 'package:flutter/material.dart';
 
+import 'kamer_design.dart';
+
+/// Palette dorée KAMER VPN (les anciens noms sont gardés pour tout le code).
 class TchiromaColors {
-  static const Color background = Color(0xFF0B1120);
-  static const Color surfaceDark = Color(0xFF111827);
-  static const Color accentCyan = Color(0xFF0EA5E9);
-  static const Color accentBlue = Color(0xFF3B82F6);
-  static const Color glassFill = Color.fromRGBO(255, 255, 255, 0.03);
-  static const Color glassFillStrong = Color.fromRGBO(255, 255, 255, 0.06);
-  static const Color glassBorder = Color.fromRGBO(255, 255, 255, 0.08);
-  static const Color textPrimary = Color(0xFFF8FAFC);
-  static const Color textSecondary = Color(0xFF94A3B8);
-  static const Color success = Color(0xFF10B981);
-  static const Color danger = Color(0xFFEF4444);
-  static const Color warning = Color(0xFFF59E0B);
+  static const Color background = Color(0xFF15120E);
+  static const Color surfaceDark = Color(0xFF1E1913);
+  static const Color accentCyan = Color(0xFFE2B04F); // or
+  static const Color accentBlue = Color(0xFFC8902F); // or foncé
+  static const Color glassFill = Color(0xD91E1913); // rgba(30,25,19,.85)
+  static const Color glassFillStrong = Color(0x0DFFECC8); // rgba(255,236,200,.05)
+  static const Color glassBorder = Color(0x38E2B04F); // rgba(226,176,79,.22)
+  static const Color textPrimary = Color(0xFFF5EBD8);
+  static const Color textSecondary = Color(0xFFB3A48A);
+  static const Color success = Color(0xFF3DDC97);
+  static const Color danger = Color(0xFFFF7A7E);
+  static const Color warning = Color(0xFFF0A35E);
+  static const Color ink = Color(0xFF2A1B0C); // texte sur bouton doré
 
   static const LinearGradient accentGradient = LinearGradient(
-    colors: [accentCyan, accentBlue],
-    begin: Alignment.topLeft,
-    end: Alignment.bottomRight,
+    colors: [Color(0xFFF2D27A), Color(0xFFC8902F)],
+    begin: Alignment.topCenter,
+    end: Alignment.bottomCenter,
   );
 }
 
@@ -28,11 +32,24 @@ ThemeData buildTchiromaTheme() {
     scaffoldBackgroundColor: TchiromaColors.background,
     colorScheme: const ColorScheme.dark(
       primary: TchiromaColors.accentCyan,
+      onPrimary: TchiromaColors.ink,
       secondary: TchiromaColors.accentBlue,
       surface: TchiromaColors.surfaceDark,
+      onSurface: TchiromaColors.textPrimary,
       error: TchiromaColors.danger,
     ),
     fontFamily: 'Inter',
+    snackBarTheme: const SnackBarThemeData(
+      backgroundColor: Color(0xFF2A231A),
+      contentTextStyle: TextStyle(color: TchiromaColors.textPrimary, fontFamily: 'Inter'),
+      behavior: SnackBarBehavior.floating,
+    ),
+    dialogTheme: const DialogThemeData(backgroundColor: TchiromaColors.surfaceDark),
+    bottomSheetTheme: const BottomSheetThemeData(backgroundColor: TchiromaColors.surfaceDark),
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(foregroundColor: TchiromaColors.accentCyan),
+    ),
+    progressIndicatorTheme: const ProgressIndicatorThemeData(color: TchiromaColors.accentCyan),
     appBarTheme: const AppBarTheme(
       backgroundColor: Colors.transparent,
       elevation: 0,
@@ -74,9 +91,7 @@ class TchiromaBackground extends StatelessWidget {
     return Container(
       width: double.infinity,
       height: double.infinity,
-      decoration: const BoxDecoration(
-        color: TchiromaColors.background,
-      ),
+      decoration: Kv.pageBackground(centerY: -0.4, radius: 1.15),
       child: Stack(
         fit: StackFit.expand,
         children: [
@@ -90,8 +105,8 @@ class TchiromaBackground extends StatelessWidget {
                 shape: BoxShape.circle,
                 gradient: RadialGradient(
                   colors: [
-                    Color.fromRGBO(14, 165, 233, 0.20),
-                    Color.fromRGBO(14, 165, 233, 0.0),
+                    Color.fromRGBO(240, 190, 90, 0.16),
+                    Color.fromRGBO(240, 190, 90, 0.0),
                   ],
                 ),
               ),
@@ -107,8 +122,8 @@ class TchiromaBackground extends StatelessWidget {
                 shape: BoxShape.circle,
                 gradient: RadialGradient(
                   colors: [
-                    Color.fromRGBO(59, 130, 246, 0.18),
-                    Color.fromRGBO(59, 130, 246, 0.0),
+                    Color.fromRGBO(226, 176, 79, 0.10),
+                    Color.fromRGBO(226, 176, 79, 0.0),
                   ],
                 ),
               ),
@@ -262,7 +277,7 @@ class GradientButton extends StatelessWidget {
       decoration: BoxDecoration(
         gradient: disabled
             ? const LinearGradient(
-                colors: [Color(0xFF1E293B), Color(0xFF1E293B)],
+                colors: [Color(0xFF2A231A), Color(0xFF2A231A)],
               )
             : TchiromaColors.accentGradient,
         borderRadius: BorderRadius.circular(16),
@@ -270,7 +285,7 @@ class GradientButton extends StatelessWidget {
             ? null
             : const [
                 BoxShadow(
-                  color: Color.fromRGBO(14, 165, 233, 0.30),
+                  color: Color.fromRGBO(217, 164, 65, 0.30),
                   blurRadius: 18,
                   offset: Offset(0, 6),
                 ),
@@ -290,20 +305,20 @@ class GradientButton extends StatelessWidget {
                       height: 22,
                       child: CircularProgressIndicator(
                         strokeWidth: 2.5,
-                        color: Colors.white,
+                        color: TchiromaColors.ink,
                       ),
                     )
                   : Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         if (icon != null) ...[
-                          Icon(icon, color: Colors.white, size: 20),
+                          Icon(icon, color: disabled ? TchiromaColors.textSecondary : TchiromaColors.ink, size: 20),
                           const SizedBox(width: 10),
                         ],
                         Text(
                           label,
-                          style: const TextStyle(
-                            color: Colors.white,
+                          style: TextStyle(
+                            color: disabled ? TchiromaColors.textSecondary : TchiromaColors.ink,
                             fontSize: 15,
                             fontWeight: FontWeight.w700,
                             letterSpacing: 0.3,
@@ -319,6 +334,7 @@ class GradientButton extends StatelessWidget {
   }
 }
 
+/// Le blason KAMER VPN (utilisé partout : démarrage, activation, profil...).
 class TchiromaShieldLogo extends StatelessWidget {
   final double size;
 
@@ -328,65 +344,8 @@ class TchiromaShieldLogo extends StatelessWidget {
   Widget build(BuildContext context) {
     return SizedBox(
       width: size,
-      height: size,
-      child: CustomPaint(
-        painter: _ShieldPainter(),
-      ),
+      height: size * 1.1,
+      child: KvLogo(width: size),
     );
   }
-}
-
-class _ShieldPainter extends CustomPainter {
-  @override
-  void paint(Canvas canvas, Size size) {
-    final w = size.width;
-    final h = size.height;
-
-    final shieldPath = Path()
-      ..moveTo(w * 0.5, h * 0.06)
-      ..lineTo(w * 0.88, h * 0.22)
-      ..quadraticBezierTo(w * 0.89, h * 0.62, w * 0.5, h * 0.94)
-      ..quadraticBezierTo(w * 0.11, h * 0.62, w * 0.12, h * 0.22)
-      ..close();
-
-    final fillPaint = Paint()
-      ..shader = const LinearGradient(
-        colors: [
-          Color.fromRGBO(14, 165, 233, 0.28),
-          Color.fromRGBO(59, 130, 246, 0.12),
-        ],
-        begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-      ).createShader(Rect.fromLTWH(0, 0, w, h));
-
-    final strokePaint = Paint()
-      ..shader = TchiromaColors.accentGradient
-          .createShader(Rect.fromLTWH(0, 0, w, h))
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = w * 0.055
-      ..strokeJoin = StrokeJoin.round;
-
-    canvas.drawPath(shieldPath, fillPaint);
-    canvas.drawPath(shieldPath, strokePaint);
-
-    // Symbole éclair / bouclier interne
-    final boltPath = Path()
-      ..moveTo(w * 0.54, h * 0.28)
-      ..lineTo(w * 0.37, h * 0.53)
-      ..lineTo(w * 0.50, h * 0.53)
-      ..lineTo(w * 0.45, h * 0.74)
-      ..lineTo(w * 0.64, h * 0.47)
-      ..lineTo(w * 0.51, h * 0.47)
-      ..close();
-
-    final boltPaint = Paint()
-      ..shader = TchiromaColors.accentGradient
-          .createShader(Rect.fromLTWH(0, 0, w, h))
-      ..style = PaintingStyle.fill;
-
-    canvas.drawPath(boltPath, boltPaint);
-  }
-
-  @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
