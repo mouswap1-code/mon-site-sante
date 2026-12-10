@@ -106,7 +106,7 @@ class TchiromaVpnService : VpnService() {
     private fun establishTun() {
         CrashReporter.step("création de l'interface VPN")
         val b = Builder()
-            .setSession("Tchiroma VPN")
+            .setSession("KAMER VPN")
             .setMtu(1500)
             .addAddress("198.18.0.1", 32)
             .addRoute("0.0.0.0", 0)
@@ -231,7 +231,7 @@ class TchiromaVpnService : VpnService() {
             val chId = "tchiroma_vpn"
             if (Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(chId) == null) {
                 nm.createNotificationChannel(
-                    NotificationChannel(chId, "Tchiroma VPN", NotificationManager.IMPORTANCE_LOW)
+                    NotificationChannel(chId, "KAMER VPN", NotificationManager.IMPORTANCE_LOW)
                 )
             }
             val open = packageManager.getLaunchIntentForPackage(packageName)
@@ -240,7 +240,7 @@ class TchiromaVpnService : VpnService() {
             ) else null
             val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, chId)
                     else @Suppress("DEPRECATION") Notification.Builder(this)
-            b.setContentTitle("Tchiroma VPN")
+            b.setContentTitle("KAMER VPN")
                 .setContentText(text)
                 .setSmallIcon(applicationInfo.icon)
                 .setOngoing(true)
