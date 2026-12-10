@@ -36,7 +36,17 @@ class SupabaseService {
   /// Validité d'une clé hors ligne après sa création dans le panel.
   static const Duration offlineKeyLifetime = Duration(days: 7);
 
-  static bool isOfflineKey(String s) => s.trim().startsWith('KMR1.');
+  static bool isOfflineKey(String s) {
+    final t = s.trim();
+    return t.startsWith('KMR1.') || t.startsWith('KMR2.');
+  }
+
+  /// Le texte saisi/collé : la clé hors ligne garde sa casse, un code normal
+  /// passe en majuscules.
+  static String normalizeInput(String s) {
+    final t = s.trim();
+    return isOfflineKey(t) ? t.replaceAll(RegExp(r'\s'), '') : t.toUpperCase();
+  }
 
   final http.Client _client;
 
@@ -82,12 +92,22 @@ class SupabaseService {
     return generated;
   }
 
-  String _getDeviceDisplayName() {
+  String? _deviceModel;
+
+  /// Nom du téléphone envoyé au panel (marque + modèle, ex. « Tecno KI5k »).
+  Future<String> _deviceDisplayName() async {
+    if (_deviceModel != null) return _deviceModel!;
     try {
-      if (Platform.isAndroid) return 'Android Tchiroma Client';
-      if (Platform.isIOS) return 'iOS Tchiroma Client';
+      final m = await _native.invokeMethod<String>('deviceModel');
+      if (m != null && m.trim().isNotEmpty) {
+        _deviceModel = m.trim();
+        return _deviceModel!;
+      }
     } catch (_) {}
-    return 'Mobile Tchiroma Client';
+    try {
+      if (Platform.isIOS) return 'iPhone';
+    } catch (_) {}
+    return 'Téléphone Android';
   }
 
   Future<ClientSession?> restoreSavedSession() async {
@@ -217,8 +237,9 @@ class SupabaseService {
 
   /// Activation SANS internet avec la clé signée fournie par le panel.
   /// Le panel confirmera ensuite l'activation (première connexion VPN).
-  Future<ClientSession> importOfflineKey(String rawKey) async {
-    final parts = rawKey.trim().replaceAll(RegExp(r'\s'), '').split('.');
+  /// Clé longue (KMR1) : base64 du contenu + signature hexadécimale.
+  Map<String, dynamic> _readKeyV1(String key) {
+    final parts = key.split('.');
     if (parts.length != 3 || parts[0] != 'KMR1') {
       throw const SupabaseException('Clé hors ligne invalide.');
     }
@@ -227,15 +248,50 @@ class SupabaseService {
     if (expected != parts[2].toLowerCase()) {
       throw const SupabaseException('Clé hors ligne invalide ou modifiée.');
     }
-
-    final Map<String, dynamic> data;
     try {
-      data = Map<String, dynamic>.from(
+      final data = Map<String, dynamic>.from(
         jsonDecode(utf8.decode(base64.decode(base64.normalize(b64)))) as Map,
       );
+      return {'iat': data['iat'], 'code': data['code'], 'servers': data['servers']};
     } catch (_) {
       throw const SupabaseException('Clé hors ligne illisible.');
     }
+  }
+
+  /// Clé courte (KMR2) : base64url( deflate( signature 16 octets + contenu ) ).
+  Map<String, dynamic> _readKeyV2(String key) {
+    final List<int> raw;
+    try {
+      final b64 = key.substring(5);
+      final packed = base64Url.decode(base64Url.normalize(b64));
+      raw = ZLibDecoder(raw: true).convert(packed);
+    } catch (_) {
+      throw const SupabaseException('Clé hors ligne illisible ou incomplète.');
+    }
+    if (raw.length < 17) {
+      throw const SupabaseException('Clé hors ligne invalide.');
+    }
+    final sig = raw.sublist(0, 16);
+    final body = raw.sublist(16);
+    final expected = Hmac(sha256, utf8.encode(_offlineKeySecret)).convert(body).bytes.sublist(0, 16);
+    var same = true;
+    for (var i = 0; i < 16; i++) {
+      if (sig[i] != expected[i]) same = false;
+    }
+    if (!same) {
+      throw const SupabaseException('Clé hors ligne invalide ou modifiée.');
+    }
+    try {
+      final data = Map<String, dynamic>.from(jsonDecode(utf8.decode(body)) as Map);
+      return {'iat': data['i'], 'code': data['c'], 'servers': data['s']};
+    } catch (_) {
+      throw const SupabaseException('Clé hors ligne illisible.');
+    }
+  }
+
+  Future<ClientSession> importOfflineKey(String rawKey) async {
+    final key = rawKey.trim().replaceAll(RegExp(r'\s'), '');
+    final data = key.startsWith('KMR2.') ? _readKeyV2(key) : _readKeyV1(key);
 
     final iat = DateTime.fromMillisecondsSinceEpoch(((data['iat'] as num?) ?? 0).toInt() * 1000);
     if (DateTime.now().difference(iat) > offlineKeyLifetime) {
@@ -263,7 +319,7 @@ class SupabaseService {
       code: code,
       device: DeviceRecord(
         deviceId: deviceId,
-        nom: _getDeviceDisplayName(),
+        nom: await _deviceDisplayName(),
         codesId: code.id,
         dataUsedGb: 0,
         bloque: false,
@@ -294,7 +350,7 @@ class SupabaseService {
       await _rpc('app_activate', {
         'p_code': normalized,
         'p_device_id': deviceId,
-        'p_device_name': _getDeviceDisplayName(),
+        'p_device_name': await _deviceDisplayName(),
       }),
     );
 
@@ -381,7 +437,7 @@ class SupabaseService {
     final device = DeviceRecord(
       id: 'demo-device-01',
       deviceId: deviceId,
-      nom: _getDeviceDisplayName(),
+      nom: _deviceModel ?? 'Téléphone Android',
       codesId: code.id,
       lastSeen: DateTime.now().toUtc(),
       dataUsedGb: 1.42,
