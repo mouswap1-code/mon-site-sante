@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -30,6 +31,12 @@ class SupabaseService {
   final http.Client _client;
 
   SupabaseService({http.Client? client}) : _client = client ?? http.Client();
+
+  static const MethodChannel _native = MethodChannel('com.tchiroma.vpn/engine');
+
+  /// Indique si le tunnel VPN est actif : les requêtes passent alors par lui
+  /// (sinon elles partiraient sans forfait et échoueraient).
+  bool Function()? tunnelActive;
 
   // Les nouvelles clés Supabase (sb_publishable_...) ne sont pas des JWT :
   // elles ne doivent être envoyées que dans l'en-tête `apikey`.
@@ -130,14 +137,24 @@ class SupabaseService {
     Map<String, dynamic> body,
   ) async {
     final uri = Uri.parse('$supabaseUrl/rest/v1/rpc/$fn');
-    final http.Response resp;
+    final _HttpReply resp;
     try {
-      resp = await _client
-          .post(uri, headers: _headers, body: jsonEncode(body))
-          .timeout(const Duration(seconds: 15));
+      if (tunnelActive?.call() == true) {
+        final m = await _native.invokeMapMethod<String, dynamic>('httpPost', {
+          'url': uri.toString(),
+          'headers': _headers,
+          'body': jsonEncode(body),
+        }).timeout(const Duration(seconds: 25));
+        resp = _HttpReply((m?['status'] as num?)?.toInt() ?? 0, (m?['body'] as String?) ?? '');
+      } else {
+        final r = await _client
+            .post(uri, headers: _headers, body: jsonEncode(body))
+            .timeout(const Duration(seconds: 15));
+        resp = _HttpReply(r.statusCode, r.body);
+      }
     } catch (_) {
       throw const SupabaseException(
-        'Impossible de joindre le serveur Supabase. Vérifiez votre connexion internet.',
+        'Impossible de joindre le serveur. Vérifiez votre connexion internet.',
       );
     }
 
@@ -362,4 +379,11 @@ class SupabaseService {
       isDemo: true,
     );
   }
+}
+
+
+class _HttpReply {
+  final int statusCode;
+  final String body;
+  const _HttpReply(this.statusCode, this.body);
 }
