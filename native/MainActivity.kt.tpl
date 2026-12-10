@@ -18,6 +18,7 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         CrashReporter.install(this)
+        VpnState.init(this)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.tchiroma.vpn/engine")
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -43,7 +44,7 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                     "stopVpn" -> {
-                        TchiromaVpnService.instance?.stopTunnel()
+                        TchiromaVpnService.requestStop(this)
                         result.success(true)
                     }
                     "getStats" -> result.success(VpnState.snapshot())
@@ -56,6 +57,7 @@ class MainActivity : FlutterActivity() {
                         val headers = call.argument<Map<String, String>>("headers") ?: emptyMap()
                         Thread {
                             try {
+                                VpnState.load()
                                 val proxy = if (VpnState.phase == "running")
                                     java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", 10808))
                                 else java.net.Proxy.NO_PROXY
@@ -97,20 +99,44 @@ class MainActivity : FlutterActivity() {
         startService(Intent(this, TchiromaVpnService::class.java).putExtra("cfg", cfg))
         Thread {
             val end = System.currentTimeMillis() + 45000
+            Thread.sleep(300)
+            VpnState.load()
             while (System.currentTimeMillis() < end && VpnState.phase == "starting") {
                 Thread.sleep(150)
+                VpnState.load()
             }
             runOnUiThread {
                 when (VpnState.phase) {
-                    "running" -> result.success(true)
+                    "running" -> {
+                        result.success(true)
+                        askBatteryExemptionOnce()
+                    }
                     "starting" -> {
-                        TchiromaVpnService.instance?.stopTunnel()
+                        TchiromaVpnService.requestStop(this)
                         result.error("TIMEOUT", "Délai dépassé : le serveur ne répond pas.", null)
                     }
                     else -> result.error("FAILED", VpnState.error ?: "Connexion impossible.", null)
                 }
             }
         }.start()
+    }
+
+    /**
+     * Une seule fois : demande à Android de ne pas « endormir » KAMER VPN
+     * (sinon certains téléphones coupent le VPN quand l'appli est fermée).
+     */
+    private fun askBatteryExemptionOnce() {
+        try {
+            val prefs = getSharedPreferences("kamer_native", MODE_PRIVATE)
+            if (prefs.getBoolean("battery_asked", false)) return
+            prefs.edit().putBoolean("battery_asked", true).apply()
+            val pm = getSystemService(POWER_SERVICE) as android.os.PowerManager
+            if (pm.isIgnoringBatteryOptimizations(packageName)) return
+            @Suppress("BatteryLife")
+            val i = Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                .setData(android.net.Uri.parse("package:$packageName"))
+            startActivity(i)
+        } catch (_: Throwable) {}
     }
 
     @Deprecated("Deprecated in Java")
