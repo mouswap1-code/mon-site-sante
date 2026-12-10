@@ -158,6 +158,9 @@ class ActivationCode {
   final String? deviceActivatedId;
   final DateTime? expiresAt;
 
+  /// Code test partagé (essai gratuit).
+  final bool isTest;
+
   const ActivationCode({
     required this.id,
     required this.code,
@@ -167,6 +170,7 @@ class ActivationCode {
     required this.isUsed,
     this.deviceActivatedId,
     this.expiresAt,
+    this.isTest = false,
   });
 
   factory ActivationCode.fromJson(Map<String, dynamic> json) {
@@ -195,6 +199,7 @@ class ActivationCode {
       expiresAt: json['expires_at'] != null
           ? DateTime.tryParse(json['expires_at'].toString())
           : null,
+      isTest: json['is_test'] == true,
     );
   }
 
@@ -207,6 +212,7 @@ class ActivationCode {
         'is_used': isUsed,
         'device_activated_id': deviceActivatedId,
         'expires_at': expiresAt?.toIso8601String(),
+        'is_test': isTest,
       };
 
   ServerConfigQuota? quotaForServer(String serverId) {
@@ -679,6 +685,9 @@ enum SyncStatus {
   expired,
   quota,
   deviceExpired,
+  trialOver,
+  trialFull,
+  trialUsed,
   noServer,
   deleted,
   unbound,
@@ -703,6 +712,12 @@ SyncStatus syncStatusFromString(String raw) {
       return SyncStatus.quota;
     case 'device_expired':
       return SyncStatus.deviceExpired;
+    case 'trial_over':
+      return SyncStatus.trialOver;
+    case 'trial_full':
+      return SyncStatus.trialFull;
+    case 'trial_used':
+      return SyncStatus.trialUsed;
     case 'no_server':
       return SyncStatus.noServer;
     case 'deleted':
@@ -743,6 +758,12 @@ class SyncResult {
         return 'Quota de données épuisé.';
       case SyncStatus.deviceExpired:
         return 'L\'abonnement de cet appareil a expiré.';
+      case SyncStatus.trialOver:
+        return 'Votre essai gratuit est terminé. Contactez-nous pour un abonnement KAMER VPN.';
+      case SyncStatus.trialFull:
+        return 'Toutes les places de ce code test sont prises. Demandez un autre code.';
+      case SyncStatus.trialUsed:
+        return 'Ce téléphone a déjà profité d\'un essai gratuit. Contactez-nous pour un abonnement.';
       case SyncStatus.noServer:
         return 'Aucun serveur VPN n\'est associé à ce code.';
       case SyncStatus.deleted:
