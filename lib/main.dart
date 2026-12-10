@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 
+import 'config/app_info.dart';
 import 'screens/activation_screen.dart';
 import 'screens/connection_screen.dart';
 import 'screens/servers_screen.dart';
+import 'models/vpn_models.dart';
 import 'services/supabase_service.dart';
 import 'services/vpn_engine_service.dart';
 import 'theme/tchiroma_theme.dart';
@@ -18,7 +20,7 @@ class TchiromaApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Tchiroma VPN',
+      title: AppInfo.name,
       debugShowCheckedModeBanner: false,
       theme: buildTchiromaTheme(),
       home: const _RootScreen(),
@@ -50,7 +52,12 @@ class _RootScreenState extends State<_RootScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _restore() async {
-    final saved = await _supabase.restoreSavedSession();
+    // L'écran de démarrage reste affiché au moins 1,8 s.
+    final results = await Future.wait<dynamic>([
+      _supabase.restoreSavedSession(),
+      Future<void>.delayed(const Duration(milliseconds: 1800)),
+    ]);
+    final saved = results[0] as ClientSession?;
     if (!mounted) return;
     if (saved != null) {
       _engine.setSession(saved);
@@ -93,15 +100,7 @@ class _RootScreenState extends State<_RootScreen> with WidgetsBindingObserver {
     Widget body;
     switch (_stage) {
       case _Stage.loading:
-        body = const Scaffold(
-          body: TchiromaBackground(
-            child: Center(
-              child: CircularProgressIndicator(
-                color: TchiromaColors.accentCyan,
-              ),
-            ),
-          ),
-        );
+        body = const SplashView();
         break;
       case _Stage.activation:
         body = ActivationScreen(
@@ -134,6 +133,117 @@ class _RootScreenState extends State<_RootScreen> with WidgetsBindingObserver {
         }
       },
       child: body,
+    );
+  }
+}
+
+
+/// Écran de démarrage : logo, nom de l'application et développeur.
+class SplashView extends StatefulWidget {
+  const SplashView({super.key});
+
+  @override
+  State<SplashView> createState() => _SplashViewState();
+}
+
+class _SplashViewState extends State<SplashView>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 900),
+  )..forward();
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final fade = CurvedAnimation(parent: _c, curve: Curves.easeOut);
+    return Scaffold(
+      body: TchiromaBackground(
+        child: SafeArea(
+          child: Column(
+            children: [
+              const Spacer(flex: 3),
+              FadeTransition(
+                opacity: fade,
+                child: ScaleTransition(
+                  scale: Tween<double>(begin: 0.85, end: 1).animate(fade),
+                  child: const Column(
+                    children: [
+                      TchiromaShieldLogo(size: 120),
+                      SizedBox(height: 22),
+                      Text(
+                        AppInfo.name,
+                        style: TextStyle(
+                          fontSize: 30,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: 2,
+                          color: TchiromaColors.textPrimary,
+                        ),
+                      ),
+                      SizedBox(height: 8),
+                      Text(
+                        'Internet rapide et sécurisé',
+                        style: TextStyle(
+                          fontSize: 14,
+                          color: TchiromaColors.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 36),
+              const SizedBox(
+                width: 26,
+                height: 26,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2.6,
+                  color: TchiromaColors.accentCyan,
+                ),
+              ),
+              const Spacer(flex: 4),
+              FadeTransition(
+                opacity: fade,
+                child: const Column(
+                  children: [
+                    Text(
+                      'Développé par',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: TchiromaColors.textSecondary,
+                      ),
+                    ),
+                    SizedBox(height: 4),
+                    Text(
+                      AppInfo.developer,
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.6,
+                        color: TchiromaColors.accentCyan,
+                      ),
+                    ),
+                    SizedBox(height: 4),
+                    Text(
+                      'Version ${AppInfo.version}',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: TchiromaColors.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 28),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
