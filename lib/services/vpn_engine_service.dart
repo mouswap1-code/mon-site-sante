@@ -433,32 +433,32 @@ class VpnEngineService extends ChangeNotifier {
     notifyListeners();
 
     try {
-      // Vérification fraîche auprès du panel avant d'ouvrir le tunnel
-      bool ok;
-      try {
-        ok = await _refreshAccess();
-      } on SupabaseException catch (e) {
-        // Pas d'internet (forfait épuisé) : on autorise la connexion avec la
-        // dernière situation connue. Le panel sera synchronisé plus tard.
-        if (!e.message.startsWith('Impossible de joindre')) rethrow;
-        final cur = _session;
-        if (cur == null) return;
-        if (cur.code.isExpired) {
+      // Connexion immédiate avec la dernière situation connue du panel.
+      // La vérification Supabase se fait juste après, en arrière-plan :
+      // si le panel a bloqué l'accès, le tunnel est coupé aussitôt.
+      final cur = _session;
+      if (cur == null) return;
+      if (cur.code.isExpired) {
+        _status = VpnTunnelStatus.error;
+        _errorMessage = 'Votre code a expiré.';
+        notifyListeners();
+        return;
+      }
+      if (_syncStatus != SyncStatus.ok && _accessMessage != null) {
+        // Accès suspendu lors de la dernière synchro : on revérifie d'abord.
+        bool ok = false;
+        try {
+          ok = await _refreshAccess();
+        } on SupabaseException catch (_) {
+          ok = false;
+        }
+        if (_session == null) return;
+        if (!ok) {
           _status = VpnTunnelStatus.error;
-          _errorMessage = 'Votre code a expiré.';
+          _errorMessage = _accessMessage ?? 'Accès refusé.';
           notifyListeners();
           return;
         }
-        _syncError = e.message;
-        ok = true;
-      }
-      if (_session == null) return; // accès retiré : retour à l'activation
-
-      if (!ok) {
-        _status = VpnTunnelStatus.error;
-        _errorMessage = _accessMessage ?? 'Accès refusé.';
-        notifyListeners();
-        return;
       }
 
       final server = _selectedServer;
@@ -504,8 +504,8 @@ class VpnEngineService extends ChangeNotifier {
       _status = VpnTunnelStatus.connected;
       _stats = const VpnLiveStats();
       _startTimers();
-      await syncNow();
       notifyListeners();
+      unawaited(syncNow()); // vérification du panel sans bloquer l'affichage
     } catch (e) {
       _status = VpnTunnelStatus.error;
       _errorMessage = e.toString();
