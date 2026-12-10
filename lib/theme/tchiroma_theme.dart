@@ -69,11 +69,16 @@ class TchiromaBackground extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Toujours en plein écran (sinon un écran court, comme le démarrage,
+    // ne prenait que la largeur de son contenu).
     return Container(
+      width: double.infinity,
+      height: double.infinity,
       decoration: const BoxDecoration(
         color: TchiromaColors.background,
       ),
       child: Stack(
+        fit: StackFit.expand,
         children: [
           Positioned(
             top: -140,
