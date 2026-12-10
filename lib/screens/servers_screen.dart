@@ -1,11 +1,11 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 
 import '../models/vpn_models.dart';
 import '../services/supabase_service.dart';
 import '../services/vpn_engine_service.dart';
 import '../theme/tchiroma_theme.dart';
+import '../widgets/quota_bar.dart';
 
 class ServersScreen extends StatefulWidget {
   final SupabaseService supabaseService;
@@ -43,76 +43,6 @@ class _ServersScreenState extends State<ServersScreen> {
         setState(() => _isRefreshing = false);
       }
     }
-  }
-
-  void _showGeneratedConfigPreview(VpnServer server) {
-    final configText = widget.vpnEngine.generateServerConfig(server);
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: TchiromaColors.surfaceDark,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      builder: (ctx) {
-        return Padding(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  Text(server.flag, style: const TextStyle(fontSize: 22)),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      'Config ${server.typeLabel} — ${server.nom}',
-                      style: const TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.copy_rounded),
-                    onPressed: () {
-                      Clipboard.setData(ClipboardData(text: configText));
-                      Navigator.pop(ctx);
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text('Configuration copiée.'),
-                        ),
-                      );
-                    },
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              Container(
-                constraints: const BoxConstraints(maxHeight: 280),
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: TchiromaColors.background,
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: TchiromaColors.glassBorder),
-                ),
-                child: SingleChildScrollView(
-                  child: SelectableText(
-                    configText,
-                    style: const TextStyle(
-                      fontFamily: 'monospace',
-                      fontSize: 12,
-                      color: TchiromaColors.accentCyan,
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 16),
-            ],
-          ),
-        );
-      },
-    );
   }
 
   Future<void> _confirmLogout() async {
@@ -178,15 +108,8 @@ class _ServersScreenState extends State<ServersScreen> {
   }
 
   Widget _serverTile(ClientSession session, VpnServer server) {
-    final quota = session.code.quotaForServer(server.id);
+    final q = session.quotaState(server.id);
     final selected = widget.vpnEngine.selectedServer?.id == server.id;
-    final quotaText = (quota == null || quota.quotaGo <= 0)
-        ? 'Illimité'
-        : '${quota.quotaGo.toStringAsFixed(0)} Go';
-    final exp = quota?.expiresAt;
-    final expText = exp != null
-        ? ' · Expire le ${DateFormat('dd/MM/yyyy').format(exp.toLocal())}'
-        : '';
 
     return GlassCard(
       margin: const EdgeInsets.only(bottom: 12),
@@ -197,6 +120,7 @@ class _ServersScreenState extends State<ServersScreen> {
         widget.onSelectServer();
       },
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(server.flag, style: const TextStyle(fontSize: 30)),
           const SizedBox(width: 14),
@@ -212,44 +136,32 @@ class _ServersScreenState extends State<ServersScreen> {
                     color: TchiromaColors.textPrimary,
                   ),
                 ),
-                const SizedBox(height: 4),
-                Text(
-                  server.endpointSummary,
-                  style: const TextStyle(
-                    fontSize: 12,
-                    color: TchiromaColors.textSecondary,
-                  ),
-                ),
                 const SizedBox(height: 8),
                 Row(
                   children: [
-                    StatusBadge(
-                      label: server.typeLabel,
-                      showDot: false,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        'Quota : $quotaText$expText',
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 12,
-                          color: TchiromaColors.textSecondary,
-                        ),
+                    StatusBadge(label: server.typeLabel, showDot: false),
+                    if (!q.available) ...[
+                      const SizedBox(width: 8),
+                      StatusBadge(
+                        label: q.isExpired ? 'Expiré' : 'Épuisé',
+                        variant: BadgeVariant.danger,
+                        showDot: false,
                       ),
-                    ),
+                    ],
                   ],
                 ),
+                const SizedBox(height: 10),
+                QuotaBar(state: q),
               ],
             ),
           ),
-          IconButton(
-            tooltip: 'Voir la configuration',
-            icon: const Icon(
-              Icons.code_rounded,
+          const SizedBox(width: 6),
+          const Padding(
+            padding: EdgeInsets.only(top: 4),
+            child: Icon(
+              Icons.chevron_right_rounded,
               color: TchiromaColors.textSecondary,
             ),
-            onPressed: () => _showGeneratedConfigPreview(server),
           ),
         ],
       ),
@@ -267,9 +179,13 @@ class _ServersScreenState extends State<ServersScreen> {
         }
 
         final dateFmt = DateFormat('dd/MM/yyyy');
-        final expiry = session.code.effectiveExpiry;
-        final expiryText =
-            expiry != null ? dateFmt.format(expiry.toLocal()) : 'Illimitée';
+        // Date d'expiration de l'appareil (définie dans le panel).
+        final expiry = session.device.expiresAt;
+        final expiryText = expiry == null
+            ? 'Illimitée'
+            : (session.device.isExpired
+                ? 'Expiré le ${dateFmt.format(expiry.toLocal())}'
+                : dateFmt.format(expiry.toLocal()));
 
         return Scaffold(
           body: TchiromaBackground(
@@ -366,11 +282,11 @@ class _ServersScreenState extends State<ServersScreen> {
                             ),
                           ],
                         ),
-                        _infoRow(Icons.event_rounded, 'Expiration', expiryText),
+                        _infoRow(Icons.event_rounded, 'Expiration appareil', expiryText),
                         _infoRow(
                           Icons.data_usage_rounded,
                           'Données utilisées',
-                          '${session.device.dataUsedGb.toStringAsFixed(2)} Go',
+                          formatGo(session.device.dataUsedGb),
                         ),
                         _infoRow(
                           Icons.smartphone_rounded,
