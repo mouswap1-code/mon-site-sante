@@ -123,8 +123,12 @@ jobs:
           <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
               <item><shape android:shape="rectangle"><solid android:color="#0B1120"/></shape></item>
               <item><bitmap android:gravity="center" android:src="@mipmap/ic_launcher"/></item>
+              <item android:bottom="56dp"><bitmap android:gravity="bottom|center_horizontal" android:src="@drawable/splash_branding"/></item>
           </layer-list>
           """
+          import shutil
+          os.makedirs(res + "/drawable-xxxhdpi", exist_ok=True)
+          shutil.copy("native/splash_branding.png", res + "/drawable-xxxhdpi/splash_branding.png")
           for d in ("drawable", "drawable-v21"):
               os.makedirs(os.path.join(res, d), exist_ok=True)
               open(os.path.join(res, d, "launch_background.xml"), "w").write(bg)
@@ -140,6 +144,7 @@ jobs:
                   <item name="android:windowBackground">@drawable/launch_background</item>
                   <item name="android:windowSplashScreenBackground">#0B1120</item>
                   <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+                  <item name="android:windowSplashScreenBrandingImage">@drawable/splash_branding</item>
               </style>
               <style name="NormalTheme" parent="@android:style/Theme.Black.NoTitleBar">
                   <item name="android:windowBackground">#0B1120</item>
