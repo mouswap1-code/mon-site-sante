@@ -66,8 +66,10 @@ jobs:
           t = open(g).read()
           kts = g.endswith(".kts")
           t = re.sub(r"minSdk(Version)?\s*=?\s*(flutter\.minSdkVersion|\d+)", "minSdk = 24" if kts else "minSdkVersion 24", t, count=1)
-          abi = 'ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }' if kts else "ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }"
-          t = t.replace("defaultConfig {", "defaultConfig {\n        " + abi, 1)
+          # Bibliotheques natives COMPRESSEES dans l'APK (Xray ~65 Mo -> ~20 Mo).
+          # Les ABI sont choisies au build avec --split-per-abi (pas d'abiFilters : conflit).
+          pk = "packaging { jniLibs { useLegacyPackaging = true } }" if kts else "packagingOptions { jniLibs { useLegacyPackaging true } }"
+          t = t.replace("android {", "android {\n    " + pk, 1)
           # Utilise le NDK deja installe sur la machine GitHub (evite un telechargement qui echoue)
           ver = ""
           sp = os.path.join(os.environ.get("ANDROID_NDK_HOME", ""), "source.properties")
@@ -199,9 +201,17 @@ jobs:
               tail = re.sub(r"(release\s*\{)", lambda m: m.group(1) + "\n            " + ref, tail, count=1)
           open(g, "w").write(head + blk + tail)
           PY
-      - name: Build APK
-        run: flutter build apk --${{ inputs.build_mode || 'release' }}
-      - uses: actions/upload-artifact@v4
+      - name: Build APK (un APK par type de processeur, plus leger)
+        run: |
+          flutter build apk --${{ inputs.build_mode || 'release' }} --split-per-abi --target-platform android-arm,android-arm64
+          ls -lh build/app/outputs/flutter-apk/
+      - name: Envoyer l'APK 64 bits (la plupart des telephones)
+        uses: actions/upload-artifact@v4
         with:
-          name: apk-${{ inputs.build_mode || 'release' }}
-          path: build/app/outputs/flutter-apk/app-${{ inputs.build_mode || 'release' }}.apk
+          name: KAMER-VPN-arm64-${{ inputs.build_mode || 'release' }}
+          path: build/app/outputs/flutter-apk/app-arm64-v8a-${{ inputs.build_mode || 'release' }}.apk
+      - name: Envoyer l'APK 32 bits (anciens telephones)
+        uses: actions/upload-artifact@v4
+        with:
+          name: KAMER-VPN-arm32-${{ inputs.build_mode || 'release' }}
+          path: build/app/outputs/flutter-apk/app-armeabi-v7a-${{ inputs.build_mode || 'release' }}.apk
