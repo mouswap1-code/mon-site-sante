@@ -52,10 +52,10 @@ class _RootScreenState extends State<_RootScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _restore() async {
-    // L'écran de démarrage reste affiché au moins 1,8 s.
+    // Court écran de démarrage (le texte est déjà sur l'écran natif).
     final results = await Future.wait<dynamic>([
       _supabase.restoreSavedSession(),
-      Future<void>.delayed(const Duration(milliseconds: 1800)),
+      Future<void>.delayed(const Duration(milliseconds: 700)),
     ]);
     final saved = results[0] as ClientSession?;
     if (!mounted) return;
