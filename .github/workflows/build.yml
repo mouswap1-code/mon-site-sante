@@ -51,11 +51,14 @@ jobs:
           m = "android/app/src/main/AndroidManifest.xml"
           s = open(m).read()
           perms = '<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\n    '
+          for perm in ("FOREGROUND_SERVICE", "FOREGROUND_SERVICE_SYSTEM_EXEMPTED", "POST_NOTIFICATIONS"):
+              if "android.permission." + perm + '"' not in s:
+                  s = s.replace("<application", '<uses-permission android:name="android.permission.' + perm + '"/>\n    <application', 1)
           if "android.permission.INTERNET" not in s:
               s = s.replace("<application", perms + "<application", 1)
           elif "ACCESS_NETWORK_STATE" not in s:
               s = s.replace("<application", '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\n    <application', 1)
-          svc = '<service android:name="com.tchiroma.vpn.TchiromaVpnService" android:permission="android.permission.BIND_VPN_SERVICE" android:exported="false">\n            <intent-filter><action android:name="android.net.VpnService"/></intent-filter>\n        </service>\n        '
+          svc = '<service android:name="com.tchiroma.vpn.TchiromaVpnService" android:permission="android.permission.BIND_VPN_SERVICE" android:foregroundServiceType="systemExempted" android:exported="false">\n            <intent-filter><action android:name="android.net.VpnService"/></intent-filter>\n        </service>\n        '
           if "TchiromaVpnService" not in s:
               s = s.replace("</application>", svc + "</application>", 1)
           open(m, "w").write(s)
