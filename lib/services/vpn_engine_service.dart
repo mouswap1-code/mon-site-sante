@@ -75,6 +75,11 @@ class VpnEngineService extends ChangeNotifier {
   }
 
   void setSession(ClientSession? newSession) {
+    // Nouveau code : la conso en attente de l'ancien code ne doit pas lui être comptée.
+    if (newSession == null || _session?.code.id != newSession.code.id) {
+      _pendingGb.clear();
+      _activeServerId = null;
+    }
     _session = newSession;
     if (newSession != null && newSession.servers.isNotEmpty) {
       if (_selectedServer == null ||
