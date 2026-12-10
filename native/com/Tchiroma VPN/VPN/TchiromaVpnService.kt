@@ -107,7 +107,7 @@ class TchiromaVpnService : VpnService() {
         CrashReporter.step("création de l'interface VPN")
         val b = Builder()
             .setSession("KAMER VPN")
-            .setMtu(1500)
+            .setMtu(8500)
             .addAddress("198.18.0.1", 32)
             .addRoute("0.0.0.0", 0)
             .addDnsServer("8.8.8.8")
@@ -122,7 +122,7 @@ class TchiromaVpnService : VpnService() {
         val conf = File(filesDir, "hev.yml")
         conf.writeText(
             "tunnel:\n" +
-            "  mtu: 1500\n" +
+            "  mtu: 8500\n" +
             "  ipv4: 198.18.0.1\n" +
             "socks5:\n" +
             "  port: $SOCKS_PORT\n" +
@@ -147,7 +147,13 @@ class TchiromaVpnService : VpnService() {
             if (tick % 10 == 1) startPing(my) // vrai ping toutes les 10 s
             tick++
             val st = try { TProxyService.TProxyGetStats() } catch (_: Throwable) { null }
-            if (st != null && st.size >= 4) {
+            val sk = socks
+            if (sk != null) {
+                // Mode SSH : seulement les données réellement transportées
+                // (les paquets UDP que SSH ne peut pas porter ne sont pas comptés).
+                VpnState.tx = sk.upBytes.get()
+                VpnState.rx = sk.downBytes.get()
+            } else if (st != null && st.size >= 4) {
                 VpnState.tx = st[1]
                 VpnState.rx = st[3]
             }
