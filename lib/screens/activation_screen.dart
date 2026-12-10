@@ -3,7 +3,9 @@ import 'package:flutter/services.dart';
 
 import '../services/supabase_service.dart';
 import '../services/vpn_engine_service.dart';
+import '../config/app_info.dart';
 import '../theme/tchiroma_theme.dart';
+import '../widgets/social_buttons.dart';
 
 class ActivationScreen extends StatefulWidget {
   final SupabaseService supabaseService;
@@ -83,10 +85,11 @@ class _ActivationScreenState extends State<ActivationScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      floatingActionButton: const SocialFloatingButtons(),
       body: TchiromaBackground(
         child: Center(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 24),
+            padding: const EdgeInsets.fromLTRB(22, 24, 22, 150),
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 440),
               child: Column(
@@ -95,7 +98,7 @@ class _ActivationScreenState extends State<ActivationScreen> {
                   const Center(child: TchiromaShieldLogo(size: 82)),
                   const SizedBox(height: 18),
                   const Text(
-                    'TCHIROMA VPN',
+                    AppInfo.name,
                     textAlign: TextAlign.center,
                     style: TextStyle(
                       fontSize: 26,
@@ -106,7 +109,7 @@ class _ActivationScreenState extends State<ActivationScreen> {
                   ),
                   const SizedBox(height: 8),
                   const Text(
-                    'Connectez votre appareil au réseau chiffré Tchiroma via votre clé d\'activation.',
+                    'Connectez votre appareil au réseau sécurisé ${AppInfo.name} avec votre code d\'activation.',
                     textAlign: TextAlign.center,
                     style: TextStyle(
                       fontSize: 14,
@@ -131,9 +134,9 @@ class _ActivationScreenState extends State<ActivationScreen> {
                                 color: TchiromaColors.textPrimary,
                               ),
                             ),
-                            StatusBadge(
-                              label: 'Supabase Sync',
-                              variant: BadgeVariant.info,
+                            const StatusBadge(
+                              label: 'Connexion sécurisée',
+                              variant: BadgeVariant.success,
                             ),
                           ],
                         ),
@@ -276,25 +279,22 @@ class _ActivationScreenState extends State<ActivationScreen> {
                       ],
                     ),
                   ),
-                  const SizedBox(height: 18),
-                  TextButton.icon(
-                    onPressed: _isLoading
-                        ? null
-                        : () {
-                            _codeController.text = SupabaseService.demoCode;
-                            _submitCode(SupabaseService.demoCode);
-                          },
-                    icon: const Icon(
-                      Icons.science_outlined,
-                      size: 18,
-                      color: TchiromaColors.accentCyan,
+                  const SizedBox(height: 22),
+                  const Text(
+                    'Besoin d\'un code ? Rejoignez notre groupe WhatsApp ou Telegram.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      color: TchiromaColors.textSecondary,
                     ),
-                    label: const Text(
-                      'Tester le flux avec le code démo (${SupabaseService.demoCode})',
-                      style: TextStyle(
-                        color: TchiromaColors.textSecondary,
-                        fontSize: 13,
-                      ),
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    '${AppInfo.name} · Développé par ${AppInfo.developer}',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: TchiromaColors.textSecondary,
                     ),
                   ),
                 ],
