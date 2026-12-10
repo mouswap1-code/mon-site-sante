@@ -215,7 +215,7 @@ class ActivationCode {
         return cfg;
       }
     }
-    return configs.isNotEmpty ? configs.first : null;
+    return null;
   }
 
   /// Date d'expiration globale : celle du code, sinon la plus lointaine des
@@ -460,6 +460,12 @@ class DeviceRecord {
   final double dataUsedGb;
   final bool bloque;
 
+  /// Date d'expiration de l'appareil (définie dans le panel). null = illimitée.
+  final DateTime? expiresAt;
+
+  /// Consommation (Go) par serveur : { "id_serveur": go }.
+  final Map<String, double> serverUsage;
+
   const DeviceRecord({
     this.id,
     required this.deviceId,
@@ -469,7 +475,32 @@ class DeviceRecord {
     this.lastSeen,
     required this.dataUsedGb,
     required this.bloque,
+    this.expiresAt,
+    this.serverUsage = const {},
   });
+
+  bool get isExpired =>
+      expiresAt != null && DateTime.now().isAfter(expiresAt!);
+
+  double usedOn(String serverId) => serverUsage[serverId] ?? 0.0;
+
+  static Map<String, double> _parseUsage(dynamic raw) {
+    if (raw is String && raw.isNotEmpty) {
+      try {
+        raw = jsonDecode(raw);
+      } catch (_) {
+        return {};
+      }
+    }
+    final out = <String, double>{};
+    if (raw is Map) {
+      raw.forEach((k, v) {
+        final d = double.tryParse(v.toString());
+        if (d != null) out[k.toString()] = d;
+      });
+    }
+    return out;
+  }
 
   factory DeviceRecord.fromJson(Map<String, dynamic> json) {
     return DeviceRecord(
@@ -484,6 +515,10 @@ class DeviceRecord {
       dataUsedGb:
           double.tryParse((json['data_used_gb'] ?? '0').toString()) ?? 0.0,
       bloque: json['bloque'] == true,
+      expiresAt: json['expires_at'] != null
+          ? DateTime.tryParse(json['expires_at'].toString())
+          : null,
+      serverUsage: _parseUsage(json['server_usage']),
     );
   }
 
@@ -496,6 +531,8 @@ class DeviceRecord {
         'last_seen': lastSeen?.toIso8601String(),
         'data_used_gb': dataUsedGb,
         'bloque': bloque,
+        'expires_at': expiresAt?.toIso8601String(),
+        'server_usage': serverUsage,
       };
 
   DeviceRecord copyWith({
@@ -503,6 +540,7 @@ class DeviceRecord {
     DateTime? lastSeen,
     double? dataUsedGb,
     bool? bloque,
+    Map<String, double>? serverUsage,
   }) {
     return DeviceRecord(
       id: id,
@@ -513,6 +551,8 @@ class DeviceRecord {
       lastSeen: lastSeen ?? this.lastSeen,
       dataUsedGb: dataUsedGb ?? this.dataUsedGb,
       bloque: bloque ?? this.bloque,
+      expiresAt: expiresAt,
+      serverUsage: serverUsage ?? this.serverUsage,
     );
   }
 }
@@ -541,6 +581,47 @@ class ClientSession {
       servers: servers ?? this.servers,
       isDemo: isDemo,
     );
+  }
+
+  /// Quota, consommation et validité d'un serveur pour cet appareil.
+  ServerQuotaState quotaState(String serverId) {
+    final cfg = code.quotaForServer(serverId);
+    return ServerQuotaState(
+      usedGo: device.usedOn(serverId),
+      quotaGo: cfg?.quotaGo ?? 0,
+      expiresAt: cfg?.expiresAt,
+    );
+  }
+}
+
+class ServerQuotaState {
+  final double usedGo;
+  final double quotaGo; // 0 = illimité
+  final DateTime? expiresAt;
+
+  const ServerQuotaState({
+    required this.usedGo,
+    required this.quotaGo,
+    this.expiresAt,
+  });
+
+  bool get unlimited => quotaGo <= 0;
+  double get remainingGo =>
+      unlimited ? double.infinity : (quotaGo - usedGo).clamp(0, quotaGo).toDouble();
+  double get fraction =>
+      unlimited ? 0 : (usedGo / quotaGo).clamp(0.0, 1.0).toDouble();
+  bool get isExpired =>
+      expiresAt != null && DateTime.now().isAfter(expiresAt!);
+  bool get isExhausted => !unlimited && usedGo >= quotaGo;
+  bool get available => !isExpired && !isExhausted;
+
+  /// Raison du blocage, ou null si le serveur est utilisable.
+  String? get blockReason {
+    if (isExpired) return 'L\'accès à ce serveur a expiré.';
+    if (isExhausted) {
+      return 'Quota épuisé pour ce serveur (${quotaGo.toStringAsFixed(quotaGo % 1 == 0 ? 0 : 1)} Go).';
+    }
+    return null;
   }
 }
 
@@ -591,6 +672,7 @@ enum SyncStatus {
   disabled,
   expired,
   quota,
+  deviceExpired,
   noServer,
   deleted,
   unbound,
@@ -613,6 +695,8 @@ SyncStatus syncStatusFromString(String raw) {
       return SyncStatus.expired;
     case 'quota':
       return SyncStatus.quota;
+    case 'device_expired':
+      return SyncStatus.deviceExpired;
     case 'no_server':
       return SyncStatus.noServer;
     case 'deleted':
@@ -651,6 +735,8 @@ class SyncResult {
         return 'Votre abonnement est expiré.';
       case SyncStatus.quota:
         return 'Quota de données épuisé.';
+      case SyncStatus.deviceExpired:
+        return 'L\'abonnement de cet appareil a expiré.';
       case SyncStatus.noServer:
         return 'Aucun serveur VPN n\'est associé à ce code.';
       case SyncStatus.deleted:
