@@ -72,10 +72,19 @@ class SshTunnel(private val c: JSONObject) {
             s.setConfig("server_host_key", s.getConfig("server_host_key") + ",ssh-rsa")
         } catch (_: Throwable) {}
         s.setConfig("PreferredAuthentications", "password,keyboard-interactive")
-        s.serverAliveInterval = 15000
-        s.serverAliveCountMax = 4
+        // Échange de clés rapide sur téléphone (les DH 4096/8192 bits prennent plusieurs secondes).
+        s.setConfig("kex", "ecdh-sha2-nistp256,curve25519-sha256,curve25519-sha256@libssh.org," +
+            "ecdh-sha2-nistp384,diffie-hellman-group14-sha256,diffie-hellman-group-exchange-sha256,diffie-hellman-group14-sha1")
+        // AES matériel du téléphone = chiffrement le plus rapide.
+        val ciphers = "aes128-gcm@openssh.com,aes128-ctr,aes256-gcm@openssh.com,aes256-ctr,chacha20-poly1305@openssh.com"
+        s.setConfig("cipher.s2c", ciphers)
+        s.setConfig("cipher.c2s", ciphers)
+        s.setConfig("compression.s2c", "none")
+        s.setConfig("compression.c2s", "none")
+        s.serverAliveInterval = 10000
+        s.serverAliveCountMax = 3
         val t0 = System.currentTimeMillis()
-        s.connect(20000)
+        s.connect(15000)
         connectMs = (System.currentTimeMillis() - t0).toInt().coerceIn(1, 9999)
         session = s
     }
