@@ -47,6 +47,82 @@ class _ServersScreenState extends State<ServersScreen> {
     }
   }
 
+  /// Logo au centre de la barre du bas : ouvre la connexion du serveur choisi.
+  Widget _centerLogoButton() {
+    return GestureDetector(
+      onTap: () {
+        if (widget.vpnEngine.selectedServer != null) widget.onSelectServer();
+      },
+      child: Container(
+        width: 72,
+        height: 72,
+        padding: const EdgeInsets.all(3),
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          gradient: TchiromaColors.accentGradient,
+          boxShadow: [
+            BoxShadow(
+              color: TchiromaColors.accentCyan.withValues(alpha: 0.45),
+              blurRadius: 18,
+              spreadRadius: 1,
+            ),
+          ],
+        ),
+        child: Container(
+          decoration: const BoxDecoration(
+            shape: BoxShape.circle,
+            color: TchiromaColors.surfaceDark,
+          ),
+          alignment: Alignment.center,
+          child: const TchiromaShieldLogo(size: 40),
+        ),
+      ),
+    );
+  }
+
+  /// Barre du bas avec un demi-cercle au milieu pour le logo.
+  Widget _bottomBar() {
+    Widget item(IconData icon, String label, bool active, VoidCallback onTap) {
+      final c = active ? TchiromaColors.accentCyan : TchiromaColors.textSecondary;
+      return Expanded(
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(16),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, color: c, size: 25),
+                const SizedBox(height: 3),
+                Text(
+                  label,
+                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: c),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return BottomAppBar(
+      shape: const CircularNotchedRectangle(),
+      notchMargin: 8,
+      color: TchiromaColors.surfaceDark,
+      elevation: 12,
+      height: 70,
+      padding: const EdgeInsets.symmetric(horizontal: 18),
+      child: Row(
+        children: [
+          item(Icons.dns_rounded, 'Serveurs', true, () {}),
+          const SizedBox(width: 84), // place du logo
+          item(Icons.person_rounded, 'Profil', false, _openProfile),
+        ],
+      ),
+    );
+  }
+
   void _openProfile() {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -170,13 +246,17 @@ class _ServersScreenState extends State<ServersScreen> {
                 : dateFmt.format(expiry.toLocal()));
 
         return Scaffold(
+          extendBody: true,
+          floatingActionButtonLocation: FloatingActionButtonLocation.centerDocked,
+          floatingActionButton: _centerLogoButton(),
+          bottomNavigationBar: _bottomBar(),
           body: TchiromaBackground(
             child: RefreshIndicator(
               onRefresh: _refresh,
               color: TchiromaColors.accentCyan,
               child: ListView(
                 physics: const AlwaysScrollableScrollPhysics(),
-                padding: const EdgeInsets.fromLTRB(20, 14, 20, 28),
+                padding: const EdgeInsets.fromLTRB(20, 14, 20, 130),
                 children: [
                   Row(
                     children: [
@@ -195,19 +275,26 @@ class _ServersScreenState extends State<ServersScreen> {
                       ),
                       InkWell(
                         customBorder: const CircleBorder(),
-                        onTap: _openProfile,
+                        onTap: _isRefreshing ? null : _refresh,
                         child: Container(
                           width: 42,
                           height: 42,
+                          padding: const EdgeInsets.all(10),
                           decoration: BoxDecoration(
                             shape: BoxShape.circle,
                             color: TchiromaColors.glassFillStrong,
                             border: Border.all(color: TchiromaColors.accentCyan, width: 1.4),
                           ),
-                          child: const Icon(
-                            Icons.person_rounded,
-                            color: TchiromaColors.accentCyan,
-                          ),
+                          child: _isRefreshing
+                              ? const CircularProgressIndicator(
+                                  strokeWidth: 2.2,
+                                  color: TchiromaColors.accentCyan,
+                                )
+                              : const Icon(
+                                  Icons.refresh_rounded,
+                                  size: 20,
+                                  color: TchiromaColors.accentCyan,
+                                ),
                         ),
                       ),
                     ],
