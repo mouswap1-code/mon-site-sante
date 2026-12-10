@@ -1,5 +1,5 @@
 name: tchiroma
-description: Application VPN KAMER VPN connectée au panel d'administration Supabase.
+description: Application VPN KAMER VPN connectée au panel d'administration.
 publish_to: "none"
 version: 1.0.0+1
 
@@ -21,6 +21,10 @@ dev_dependencies:
 flutter:
   uses-material-design: true
 
+  # Blason KAMER VPN
+  assets:
+    - native/kamer_logo.png
+
   # Polices du design KAMER VPN (fichiers dans le dossier native/)
   fonts:
     - family: Inter
@@ -40,6 +44,10 @@ flutter:
         - asset: native/font-SpaceGrotesk-600.ttf
           weight: 600
         - asset: native/font-SpaceGrotesk-700.ttf
+          weight: 700
+    - family: Cinzel
+      fonts:
+        - asset: native/font-Cinzel-700.ttf
           weight: 700
     - family: JetBrainsMono
       fonts:
