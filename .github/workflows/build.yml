@@ -123,7 +123,7 @@ jobs:
           open(m, "w").write(s)
           bg = """<?xml version="1.0" encoding="utf-8"?>
           <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-              <item><shape android:shape="rectangle"><solid android:color="#0B1120"/></shape></item>
+              <item><shape android:shape="rectangle"><solid android:color="#15120E"/></shape></item>
               <item><bitmap android:gravity="center" android:src="@mipmap/ic_launcher"/></item>
               <item android:bottom="56dp"><bitmap android:gravity="bottom|center_horizontal" android:src="@drawable/splash_branding"/></item>
           </layer-list>
@@ -136,7 +136,7 @@ jobs:
               open(os.path.join(res, d, "launch_background.xml"), "w").write(bg)
           # Fond sombre (pas de flash blanc) entre l'ecran natif et Flutter
           for f in glob.glob(res + "/values*/styles.xml"):
-              t = open(f).read().replace("?android:colorBackground", "#0B1120")
+              t = open(f).read().replace("?android:colorBackground", "#15120E")
               open(f, "w").write(t)
           # Android 12+ : ecran de demarrage systeme sombre
           os.makedirs(res + "/values-v31", exist_ok=True)
@@ -144,12 +144,12 @@ jobs:
           <resources>
               <style name="LaunchTheme" parent="@android:style/Theme.Black.NoTitleBar">
                   <item name="android:windowBackground">@drawable/launch_background</item>
-                  <item name="android:windowSplashScreenBackground">#0B1120</item>
+                  <item name="android:windowSplashScreenBackground">#15120E</item>
                   <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
                   <item name="android:windowSplashScreenBrandingImage">@drawable/splash_branding</item>
               </style>
               <style name="NormalTheme" parent="@android:style/Theme.Black.NoTitleBar">
-                  <item name="android:windowBackground">#0B1120</item>
+                  <item name="android:windowBackground">#15120E</item>
               </style>
           </resources>
           """)
