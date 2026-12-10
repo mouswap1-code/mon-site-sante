@@ -7,6 +7,7 @@ import '../config/app_info.dart';
 import '../theme/kamer_design.dart';
 import '../theme/tchiroma_theme.dart';
 import '../widgets/social_buttons.dart';
+import 'qr_scan_screen.dart';
 
 class ActivationScreen extends StatefulWidget {
   final SupabaseService supabaseService;
@@ -70,8 +71,8 @@ class _ActivationScreenState extends State<ActivationScreen> {
         if (msg.startsWith('Impossible de joindre')) {
           msg = 'Pas de connexion internet.\n'
               'Demandez à votre revendeur la « clé hors ligne » de votre code '
-              '(elle commence par KMR1.) et collez-la ici : '
-              'elle s\'active sans internet.';
+              '(ou son QR code) : collez-la ici ou touchez « Scanner un QR ». '
+              'Elle s\'active sans internet.';
         }
         setState(() {
           _errorText = msg;
@@ -82,6 +83,16 @@ class _ActivationScreenState extends State<ActivationScreen> {
         setState(() => _isLoading = false);
       }
     }
+  }
+
+  /// Scanne le QR code de la clé hors ligne, puis l'active directement.
+  Future<void> _scanQr() async {
+    final value = await Navigator.of(context).push<String>(
+      MaterialPageRoute(builder: (_) => const QrScanScreen()),
+    );
+    if (!mounted || value == null || value.trim().isEmpty) return;
+    _codeController.text = SupabaseService.normalizeInput(value);
+    await _submitCode();
   }
 
   @override
@@ -175,7 +186,7 @@ class _ActivationScreenState extends State<ActivationScreen> {
                           ),
                           decoration: InputDecoration(
                             hintText: 'TCH-XXXXXXXXXXXX',
-                            helperText: 'Sans internet ? Collez votre clé hors ligne (KMR1.…)',
+                            helperText: 'Sans internet ? Collez votre clé hors ligne (KMR…) ou scannez son QR code',
                             helperMaxLines: 2,
                             prefixIcon: const Icon(
                               Icons.vpn_key_rounded,
@@ -195,7 +206,7 @@ class _ActivationScreenState extends State<ActivationScreen> {
                                   final t = clip!.text!.trim();
                                   // La clé hors ligne est sensible à la casse.
                                   _codeController.text =
-                                      t.startsWith('KMR1.') ? t : t.toUpperCase();
+                                      SupabaseService.normalizeInput(t);
                                 }
                               },
                             ),
@@ -240,6 +251,21 @@ class _ActivationScreenState extends State<ActivationScreen> {
                           icon: Icons.shield_outlined,
                           isLoading: _isLoading,
                           onPressed: _submitCode,
+                        ),
+                        const SizedBox(height: 10),
+                        SizedBox(
+                          width: double.infinity,
+                          height: 48,
+                          child: OutlinedButton.icon(
+                            onPressed: _isLoading ? null : _scanQr,
+                            icon: const Icon(Icons.qr_code_scanner_rounded, color: Kv.goldText, size: 22),
+                            label: Text('Scanner un QR', style: Kv.g(15, FontWeight.w700, color: Kv.goldText)),
+                            style: OutlinedButton.styleFrom(
+                              backgroundColor: Kv.buttonFill,
+                              side: const BorderSide(color: Kv.buttonBorder),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                            ),
+                          ),
                         ),
                         const SizedBox(height: 16),
                         Container(
