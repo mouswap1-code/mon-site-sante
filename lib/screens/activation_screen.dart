@@ -66,8 +66,15 @@ class _ActivationScreenState extends State<ActivationScreen> {
       }
     } catch (e) {
       if (mounted) {
+        var msg = e.toString();
+        if (msg.startsWith('Impossible de joindre')) {
+          msg = 'Pas de connexion internet.\n'
+              'Demandez à votre revendeur la « clé hors ligne » de votre code '
+              '(elle commence par KMR1.) et collez-la ici : '
+              'elle s\'active sans internet.';
+        }
         setState(() {
-          _errorText = e.toString();
+          _errorText = msg;
         });
       }
     } finally {
@@ -86,6 +93,7 @@ class _ActivationScreenState extends State<ActivationScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      floatingActionButtonLocation: FloatingActionButtonLocation.centerFloat,
       floatingActionButton: const SocialFloatingButtons(),
       body: TchiromaBackground(
         child: Center(
@@ -153,7 +161,7 @@ class _ActivationScreenState extends State<ActivationScreen> {
                             color: TchiromaColors.textPrimary,
                           ),
                           decoration: InputDecoration(
-                            hintText: 'TCH-XXXXXXXXXXXX',
+                            hintText: 'TCH-XXXXXXXXXXXX ou clé KMR1.…',
                             prefixIcon: const Icon(
                               Icons.vpn_key_rounded,
                               color: TchiromaColors.accentCyan,
@@ -169,8 +177,10 @@ class _ActivationScreenState extends State<ActivationScreen> {
                                 final clip =
                                     await Clipboard.getData('text/plain');
                                 if (clip?.text != null) {
+                                  final t = clip!.text!.trim();
+                                  // La clé hors ligne est sensible à la casse.
                                   _codeController.text =
-                                      clip!.text!.trim().toUpperCase();
+                                      t.startsWith('KMR1.') ? t : t.toUpperCase();
                                 }
                               },
                             ),
