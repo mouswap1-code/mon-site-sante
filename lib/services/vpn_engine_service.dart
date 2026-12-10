@@ -29,7 +29,9 @@ class VpnEngineService extends ChangeNotifier {
   bool _isSyncing = false;
 
   // Consommation (Go) pas encore envoyée au panel.
-  double _pendingGb = 0;
+  // (par serveur : la conso de chaque serveur est décomptée séparément)
+  final Map<String, double> _pendingGb = {};
+  String? _activeServerId; // serveur du tunnel en cours
   SyncStatus _syncStatus = SyncStatus.ok;
   String? _accessMessage;
   String? _revokedMessage;
@@ -90,7 +92,7 @@ class VpnEngineService extends ChangeNotifier {
       _pollTimer = null;
       _accessMessage = null;
       _syncStatus = SyncStatus.ok;
-      _pendingGb = 0;
+      _pendingGb.clear();
     } else {
       _pollTimer ??= Timer.periodic(const Duration(seconds: 45), (_) {
         syncNow();
@@ -310,14 +312,14 @@ class VpnEngineService extends ChangeNotifier {
 
   /// Interroge Supabase et applique la réponse. Retourne true si l'accès
   /// est valide. Lève une exception en cas d'erreur réseau.
-  Future<bool> _refreshAccess({double delta = 0}) async {
+  Future<bool> _refreshAccess({double delta = 0, String? serverId}) async {
     final s = _session;
     if (s == null) return false;
 
     final result = await _supabaseService.syncSession(
       s,
       deltaGb: delta,
-      serverId: _selectedServer?.id,
+      serverId: serverId ?? _activeServerId ?? _selectedServer?.id,
     );
     if (_session == null) return false; // déconnecté pendant l'attente
 
@@ -352,6 +354,16 @@ class VpnEngineService extends ChangeNotifier {
 
     if (result.isOk) {
       _accessMessage = null;
+      final active = _activeServerId;
+      if (_status == VpnTunnelStatus.connected && active != null && _session != null) {
+        final q = _session!.quotaState(active);
+        if (!q.available) {
+          await _handleForcedTermination(
+            '${q.blockReason} Tunnel fermé. Choisissez un autre serveur.',
+          );
+          return;
+        }
+      }
       if (_status == VpnTunnelStatus.connected &&
           previousId != null &&
           _selectedServer?.id != previousId) {
@@ -388,7 +400,7 @@ class VpnEngineService extends ChangeNotifier {
     _stats = const VpnLiveStats();
     _errorMessage = null;
     _accessMessage = null;
-    _pendingGb = 0;
+    _pendingGb.clear();
     _revokedMessage = message;
     notifyListeners();
   }
@@ -400,11 +412,24 @@ class VpnEngineService extends ChangeNotifier {
     _syncError = null;
     notifyListeners();
 
-    final delta = _pendingGb;
     try {
-      await _refreshAccess(delta: delta);
-      final left = _pendingGb - delta;
-      _pendingGb = left < 0 ? 0.0 : left;
+      final pending = Map<String, double>.from(_pendingGb)
+        ..removeWhere((_, v) => v <= 0);
+      if (pending.isEmpty) {
+        await _refreshAccess();
+      } else {
+        // Une synchro par serveur consommé : chaque quota reçoit sa propre conso.
+        for (final e in pending.entries) {
+          await _refreshAccess(delta: e.value, serverId: e.key);
+          if (_session == null) break;
+          final left = (_pendingGb[e.key] ?? 0) - e.value;
+          if (left <= 0) {
+            _pendingGb.remove(e.key);
+          } else {
+            _pendingGb[e.key] = left;
+          }
+        }
+      }
     } on SupabaseException catch (e) {
       _syncError = e.message; // hors ligne : on réessaiera à la prochaine synchro
     } catch (e) {
@@ -444,6 +469,12 @@ class VpnEngineService extends ChangeNotifier {
         notifyListeners();
         return;
       }
+      if (cur.device.isExpired) {
+        _status = VpnTunnelStatus.error;
+        _errorMessage = 'L\'abonnement de cet appareil a expiré.';
+        notifyListeners();
+        return;
+      }
       if (_syncStatus != SyncStatus.ok && _accessMessage != null) {
         // Accès suspendu lors de la dernière synchro : on revérifie d'abord.
         bool ok = false;
@@ -465,6 +496,14 @@ class VpnEngineService extends ChangeNotifier {
       if (server == null) {
         _status = VpnTunnelStatus.error;
         _errorMessage = 'Ce serveur n\'est plus disponible pour votre compte.';
+        notifyListeners();
+        return;
+      }
+
+      final qs = _session!.quotaState(server.id);
+      if (!qs.available) {
+        _status = VpnTunnelStatus.error;
+        _errorMessage = qs.blockReason;
         notifyListeners();
         return;
       }
@@ -499,6 +538,7 @@ class VpnEngineService extends ChangeNotifier {
       }
 
       _usingNativeEngine = true;
+      _activeServerId = server.id;
       _lastTx = 0;
       _lastRx = 0;
       _status = VpnTunnelStatus.connected;
@@ -547,20 +587,26 @@ class VpnEngineService extends ChangeNotifier {
         );
 
         final currentSession = _session;
-        if (currentSession != null) {
+        final sid = _activeServerId;
+        if (currentSession != null && sid != null) {
           final addedGb = (dTx + dRx) / (1024 * 1024 * 1024);
-          _pendingGb += addedGb;
-          final nextGb = currentSession.device.dataUsedGb + addedGb;
-          _session = currentSession.copyWith(
-            device: currentSession.device.copyWith(dataUsedGb: nextGb),
-          );
+          if (addedGb > 0) {
+            _pendingGb[sid] = (_pendingGb[sid] ?? 0) + addedGb;
+            final usage = Map<String, double>.from(currentSession.device.serverUsage);
+            usage[sid] = (usage[sid] ?? 0) + addedGb;
+            _session = currentSession.copyWith(
+              device: currentSession.device.copyWith(
+                dataUsedGb: currentSession.device.dataUsedGb + addedGb,
+                serverUsage: usage,
+              ),
+            );
+          }
 
-          final quota = _selectedServer != null
-              ? currentSession.code.quotaForServer(_selectedServer!.id)
-              : null;
-          if (quota != null && quota.quotaGo > 0 && nextGb >= quota.quotaGo) {
+          // Quota de CE serveur uniquement.
+          final q = _session!.quotaState(sid);
+          if (q.isExhausted) {
             await _handleForcedTermination(
-              'Quota data atteint (${quota.quotaGo.toStringAsFixed(1)} Go). Tunnel fermé.',
+              '${q.blockReason} Tunnel fermé. Choisissez un autre serveur.',
             );
             return;
           }
