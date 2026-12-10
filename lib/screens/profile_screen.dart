@@ -152,7 +152,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           final clip = await Clipboard.getData('text/plain');
                           if (clip?.text != null) {
                             final t = clip!.text!.trim();
-                            ctrl.text = t.startsWith('KMR1.') ? t : t.toUpperCase();
+                            ctrl.text = SupabaseService.normalizeInput(t);
                           }
                         },
                       ),
