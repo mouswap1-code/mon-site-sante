@@ -47,7 +47,15 @@ object CrashReporter {
         var r: String? = null
         try {
             if (crash.exists()) r = crash.readText()
-            else if (st.exists()) r = "L'application s'est fermée pendant l'étape : " + st.readText()
+            else if (st.exists()) {
+                val step = st.readText()
+                // Arrêt pendant que le tunnel tournait normalement (mise à jour de l'appli,
+                // appli fermée depuis les tâches récentes, téléphone redémarré...) :
+                // ce n'est pas un plantage, on ne l'affiche pas.
+                if (!step.startsWith("tunnel actif")) {
+                    r = "L'application s'est fermée pendant l'étape : " + step
+                }
+            }
             if (r != null) {
                 val log = File(d, "hev.log")
                 if (log.exists() && log.length() > 0) r += "\n--- tun2socks ---\n" + log.readText().takeLast(1200)
