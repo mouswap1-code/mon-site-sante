@@ -199,7 +199,7 @@ class _RingPainter extends CustomPainter {
       old.rotation != rotation || old.busy != busy || old.on != on || old.color != color;
 }
 
-/// Bouton flottant « Rejoindre Telegram » qui va et vient et clignote.
+/// Bouton flottant « Rejoindre Telegram » : transparent, il clignote doucement.
 class TelegramJoinButton extends StatefulWidget {
   final VoidCallback onTap;
 
@@ -213,7 +213,7 @@ class _TelegramJoinButtonState extends State<TelegramJoinButton>
     with SingleTickerProviderStateMixin {
   late final AnimationController _c = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 2200),
+    duration: const Duration(milliseconds: 900),
   )..repeat(reverse: true);
 
   @override
@@ -224,48 +224,28 @@ class _TelegramJoinButtonState extends State<TelegramJoinButton>
 
   @override
   Widget build(BuildContext context) {
-    const blue = Color(0xFF229ED9);
     return AnimatedBuilder(
       animation: _c,
       builder: (context, child) {
         final t = Curves.easeInOut.transform(_c.value);
-        // va et vient horizontal + clignotement
-        final dx = (t - 0.5) * 70;
-        final blink = 0.65 + 0.35 * (0.5 + 0.5 * math.sin(_c.value * math.pi * 6));
-        return Transform.translate(
-          offset: Offset(dx, 0),
-          child: Opacity(
-            opacity: blink,
-            child: Container(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(30),
-                boxShadow: [
-                  BoxShadow(
-                    color: blue.withValues(alpha: 0.35 + 0.35 * t),
-                    blurRadius: 14 + 10 * t,
-                    spreadRadius: 1 + 3 * t,
-                  ),
-                ],
-              ),
-              child: child,
-            ),
-          ),
-        );
+        return Opacity(opacity: 0.45 + 0.55 * t, child: child);
       },
       child: Material(
-        color: blue,
-        shape: const StadiumBorder(),
+        color: const Color.fromRGBO(255, 255, 255, 0.06),
+        shape: const StadiumBorder(
+          side: BorderSide(color: Color.fromRGBO(255, 255, 255, 0.55), width: 1.2),
+        ),
         child: InkWell(
           customBorder: const StadiumBorder(),
           onTap: widget.onTap,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 13),
+            padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 12),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
                 Transform.rotate(
                   angle: -math.pi / 6,
-                  child: const Icon(Icons.send_rounded, color: Colors.white, size: 20),
+                  child: const Icon(Icons.send_rounded, color: Colors.white, size: 19),
                 ),
                 const SizedBox(width: 10),
                 const Text(
