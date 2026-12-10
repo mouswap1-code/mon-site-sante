@@ -1,311 +1,206 @@
 package com.tchiroma.vpn
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
-import android.content.Intent
-import android.content.pm.ServiceInfo
-import android.net.VpnService
-import android.os.Build
-import android.os.ParcelFileDescriptor
+import com.jcraft.jsch.JSch
+import com.jcraft.jsch.Proxy
+import com.jcraft.jsch.Session
+import com.jcraft.jsch.SocketFactory
 import org.json.JSONObject
-import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.io.PushbackInputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
-class TchiromaVpnService : VpnService() {
-    companion object {
-        @Volatile var instance: TchiromaVpnService? = null
-        const val SOCKS_PORT = 10808
-    }
+/**
+ * Tunnel SSH. Le chemin réseau (TCP, TLS/SNI, payload HTTP, WebSocket...) est géré par PayloadProxy,
+ * puis JSch fait la session SSH normale par-dessus.
+ */
+class SshTunnel(private val c: JSONObject) {
+    lateinit var session: Session
+    var connectMs: Int = 0
 
-    private var tun: ParcelFileDescriptor? = null
-    private var ssh: SshTunnel? = null
-    private var socks: Socks5Server? = null
-    private var xray: XrayRunner? = null
-    private var hevStarted = false
+    val isAlive: Boolean get() = ::session.isInitialized && session.isConnected
 
-    // Numéro de la tentative en cours : une ancienne tentative s'arrête d'elle-même.
-    @Volatile private var gen = 0
-
-    override fun onCreate() {
-        super.onCreate()
-        CrashReporter.install(this)
-    }
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val cfg = intent?.getStringExtra("cfg")
-        if (cfg == null) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        instance = this
-        goForeground("Connexion en cours…")
-        val my = ++gen
-        VpnState.reset("starting")
-        Thread {
-            cleanup() // jamais sur le thread principal (accès réseau)
-            run(cfg, my)
-        }.also { it.isDaemon = true; it.start() }
-        return START_NOT_STICKY
-    }
-
-    private fun alive(my: Int) = gen == my
-
-    private fun run(cfg: String, my: Int) {
-        try {
-            val j = JSONObject(cfg)
-            when (j.optString("engine")) {
-                "ssh" -> {
-                    CrashReporter.step("connexion au serveur SSH")
-                    val t = SshTunnel(j.getJSONObject("ssh"))
-                    ssh = t
-                    t.connect()
-                    if (!alive(my)) return
-                    CrashReporter.step("démarrage du proxy SOCKS local")
-                    val s = Socks5Server(t, SOCKS_PORT)
-                    socks = s
-                    s.start()
-                }
-                "xray" -> {
-                    CrashReporter.step("démarrage du moteur Xray")
-                    val x = XrayRunner(this)
-                    xray = x
-                    x.start(j.getString("xray"))
-                }
-                else -> throw IllegalStateException("Protocole non pris en charge.")
+    /** Plusieurs essais : le réseau mobile coupe parfois la première tentative. */
+    fun connect() {
+        var last: Throwable? = null
+        for (attempt in 1..3) {
+            try {
+                connectOnce()
+                return
+            } catch (e: Throwable) {
+                last = e
+                val m = (e.message ?: "") + " " + (e.cause?.message ?: "")
+                val retryable = m.contains("reset", true) || m.contains("timed out", true) ||
+                    m.contains("timeout", true) || m.contains("Broken pipe", true) ||
+                    m.contains("banni", true) || m.contains("closed", true) || m.contains("ferm", true)
+                if (!retryable || attempt == 3) throw e
+                try { if (::session.isInitialized) session.disconnect() } catch (_: Throwable) {}
+                Thread.sleep(700L * attempt)
             }
-            if (!alive(my)) return
-            establishTun()
-            if (!alive(my)) return
-            VpnState.phase = "running"
-            goForeground("Connecté")
-            CrashReporter.step("tunnel actif (trafic en cours)")
-            monitor(my)
-        } catch (e: Throwable) {
-            if (alive(my)) fail(describe(e), my)
         }
+        throw last ?: IllegalStateException("Connexion SSH impossible.")
     }
 
-    private fun describe(e: Throwable): String {
-        var m = e.message ?: e.javaClass.simpleName
-        if (m.contains("Auth fail", true) || m.contains("auth cancel", true))
-            m = "Identifiants SSH refusés (utilisateur / mot de passe)."
-        else if (m.contains("timeout", true) || m.contains("timed out", true))
-            m = "Délai dépassé : le serveur ne répond pas ($m)."
-        else if (m.contains("Connection reset", true) || m.contains("Broken pipe", true))
-            m = "Connexion coupée par le réseau ou le serveur. Réessayez (vérifiez le payload / l'hôte)."
-        else if (m.contains("Connection refused", true))
-            m = "Connexion refusée par le serveur."
-        else if (m.contains("Unable to resolve", true) || m.contains("UnknownHost", true))
-            m = "Nom de domaine introuvable (vérifiez l'adresse du serveur)."
-        else if (e is UnsatisfiedLinkError)
-            m = "Module tun2socks absent ou invalide dans l'APK ($m)."
-        return m
-    }
+    private fun connectOnce() {
+        val user = c.optString("user")
+        val pass = c.optString("pass")
+        if (user.isEmpty() || pass.isEmpty()) throw IllegalStateException("Identifiants SSH manquants sur ce serveur.")
 
-    private fun establishTun() {
-        CrashReporter.step("création de l'interface VPN")
-        val b = Builder()
-            .setSession("KAMER VPN")
-            .setMtu(8500)
-            .addAddress("198.18.0.1", 32)
-            .addRoute("0.0.0.0", 0)
-            .addDnsServer("8.8.8.8")
-            .addDnsServer("1.1.1.1")
-        // Les connexions de l'appli elle-même (SSH / Xray) ne passent pas dans le tunnel.
-        b.addDisallowedApplication(packageName)
-        val pfd = b.establish() ?: throw IllegalStateException("Android a refusé le VPN : un autre VPN est actif (NPV, etc.). Déconnectez-le, désactivez son « VPN permanent », puis réessayez.")
-        tun = pfd
-
-        val log = CrashReporter.hevLog() ?: File(filesDir, "hev.log")
-        try { log.delete() } catch (_: Throwable) {}
-        val conf = File(filesDir, "hev.yml")
-        conf.writeText(
-            "tunnel:\n" +
-            "  mtu: 8500\n" +
-            "  ipv4: 198.18.0.1\n" +
-            "socks5:\n" +
-            "  port: $SOCKS_PORT\n" +
-            "  address: 127.0.0.1\n" +
-            "  udp: 'udp'\n" +
-            "misc:\n" +
-            "  task-stack-size: 81920\n" +
-            "  log-file: ${log.absolutePath}\n" +
-            "  log-level: warn\n"
+        val proxy = PayloadProxy(
+            connectHost = c.getString("connectHost"),
+            connectPort = c.getInt("connectPort"),
+            tls = c.optBoolean("tls"),
+            sni = c.optString("sni"),
+            payload = c.optString("payload"),
+            payloadHost = c.optString("host"),
+            payloadPort = c.optInt("port", 22),
         )
-        CrashReporter.step("démarrage tun2socks (hev)")
-        if (!TProxyService.TProxyStartService(conf.absolutePath, pfd.fd))
-            throw IllegalStateException("Le module tun2socks n'a pas pu démarrer.")
-        hevStarted = true
-    }
-
-    private fun monitor(my: Int) {
-        var tick = 0
-        while (alive(my)) {
-            try { Thread.sleep(1000) } catch (_: InterruptedException) { return }
-            if (!alive(my)) return
-            if (tick % 10 == 1) startPing(my) // vrai ping toutes les 10 s
-            tick++
-            val st = try { TProxyService.TProxyGetStats() } catch (_: Throwable) { null }
-            val sk = socks
-            if (sk != null) {
-                // Mode SSH : seulement les données réellement transportées
-                // (les paquets UDP que SSH ne peut pas porter ne sont pas comptés).
-                VpnState.tx = sk.upBytes.get()
-                VpnState.rx = sk.downBytes.get()
-            } else if (st != null && st.size >= 4) {
-                VpnState.tx = st[1]
-                VpnState.rx = st[3]
-            }
-            val t = ssh
-            if (t != null && !t.isAlive) {
-                // Reconnexion automatique sans couper le VPN.
-                if (!reconnectSsh(t, my)) { fail("Connexion SSH perdue (reconnexion impossible).", my); return }
-            }
-            if (xray != null && xray?.isRunning == false) { fail("Le moteur Xray s'est arrêté.", my); return }
-        }
-    }
-
-    @Volatile private var pinging = false
-
-    /**
-     * Vrai ping : une petite requête HTTP (réponse 204 vide) envoyée À TRAVERS le tunnel,
-     * comme le « délai réel » de v2rayNG. Mesure le temps aller-retour complet.
-     */
-    private fun startPing(my: Int) {
-        if (pinging) return
-        pinging = true
-        Thread {
-            try {
-                val ms = measurePing()
-                if (alive(my) && ms > 0) VpnState.pingMs = ms
-            } catch (_: Throwable) {
-            } finally {
-                pinging = false
-            }
-        }.also { it.isDaemon = true; it.start() }
-    }
-
-    private fun measurePing(): Int {
-        val host = "www.gstatic.com"
-        java.net.Socket().use { s ->
-            s.soTimeout = 8000
-            s.tcpNoDelay = true
-            s.connect(java.net.InetSocketAddress("127.0.0.1", SOCKS_PORT), 2000)
-            val i = java.io.DataInputStream(s.getInputStream())
-            val o = s.getOutputStream()
-            val t0 = System.nanoTime()
-            o.write(byteArrayOf(5, 1, 0)); o.flush()
-            i.readFully(ByteArray(2))
-            val h = host.toByteArray()
-            o.write(byteArrayOf(5, 1, 0, 3, h.size.toByte()) + h + byteArrayOf(0, 80))
-            o.flush()
-            val r = ByteArray(4); i.readFully(r)
-            if (r[1].toInt() != 0) return -1
-            when (r[3].toInt()) {
-                1 -> i.readFully(ByteArray(6))
-                4 -> i.readFully(ByteArray(18))
-                3 -> i.readFully(ByteArray(i.readUnsignedByte() + 2))
-            }
-            o.write("GET /generate_204 HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n".toByteArray())
-            o.flush()
-            if (i.read() < 0) return -1 // premier octet de la réponse
-            return ((System.nanoTime() - t0) / 1_000_000).toInt().coerceIn(1, 9999)
-        }
-    }
-
-    private fun reconnectSsh(t: SshTunnel, my: Int): Boolean {
-        goForeground("Reconnexion…")
-        for (i in 1..4) {
-            if (!alive(my)) return false
-            try {
-                t.close()
-                t.connect()
-                goForeground("Connecté")
-                return true
-            } catch (_: Throwable) {
-                try { Thread.sleep(1500L * i) } catch (_: InterruptedException) { return false }
-            }
-        }
-        return false
-    }
-
-    /** Service au premier plan : Android ne coupe plus le VPN quand on change d'appli. */
-    private fun goForeground(text: String) {
+        val jsch = JSch()
+        val s = jsch.getSession(user, c.optString("host", c.getString("connectHost")), c.optInt("port", 22))
+        s.setPassword(pass)
+        s.setProxy(proxy)
+        s.setConfig("StrictHostKeyChecking", "no")
         try {
-            val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-            val chId = "tchiroma_vpn"
-            if (Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(chId) == null) {
-                nm.createNotificationChannel(
-                    NotificationChannel(chId, "KAMER VPN", NotificationManager.IMPORTANCE_LOW)
-                )
+            s.setConfig("server_host_key", s.getConfig("server_host_key") + ",ssh-rsa")
+        } catch (_: Throwable) {}
+        s.setConfig("PreferredAuthentications", "password,keyboard-interactive")
+        // Échange de clés rapide sur téléphone (les DH 4096/8192 bits prennent plusieurs secondes).
+        s.setConfig("kex", "ecdh-sha2-nistp256,curve25519-sha256,curve25519-sha256@libssh.org," +
+            "ecdh-sha2-nistp384,diffie-hellman-group14-sha256,diffie-hellman-group-exchange-sha256,diffie-hellman-group14-sha1")
+        // AES matériel du téléphone = chiffrement le plus rapide.
+        val ciphers = "aes128-gcm@openssh.com,aes128-ctr,aes256-gcm@openssh.com,aes256-ctr,chacha20-poly1305@openssh.com"
+        s.setConfig("cipher.s2c", ciphers)
+        s.setConfig("cipher.c2s", ciphers)
+        s.setConfig("compression.s2c", "none")
+        s.setConfig("compression.c2s", "none")
+        s.serverAliveInterval = 10000
+        s.serverAliveCountMax = 3
+        val t0 = System.currentTimeMillis()
+        s.connect(15000)
+        connectMs = (System.currentTimeMillis() - t0).toInt().coerceIn(1, 9999)
+        session = s
+    }
+
+    fun close() {
+        try { if (::session.isInitialized) session.disconnect() } catch (_: Throwable) {}
+    }
+}
+
+class PayloadProxy(
+    private val connectHost: String,
+    private val connectPort: Int,
+    private val tls: Boolean,
+    private val sni: String,
+    private val payload: String,
+    private val payloadHost: String,
+    private val payloadPort: Int,
+) : Proxy {
+    private var socket: Socket? = null
+    private var input: InputStream? = null
+    private var output: OutputStream? = null
+
+    override fun connect(sf: SocketFactory?, host: String?, port: Int, timeout: Int) {
+        val raw = Socket()
+        raw.tcpNoDelay = true
+        // Tampons plus grands = meilleur débit en téléchargement / streaming.
+        try { raw.receiveBufferSize = 2 * 1024 * 1024 } catch (_: Throwable) {}
+        try { raw.sendBufferSize = 512 * 1024 } catch (_: Throwable) {}
+        raw.connect(InetSocketAddress(connectHost, connectPort), 12000)
+        var sock: Socket = raw
+        if (tls) {
+            val tm = arrayOf<TrustManager>(object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<X509Certificate>?, authType: String?) {}
+                override fun checkServerTrusted(chain: Array<X509Certificate>?, authType: String?) {}
+                override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
+            })
+            val ctx = SSLContext.getInstance("TLS")
+            ctx.init(null, tm, SecureRandom())
+            val ssl = ctx.socketFactory.createSocket(raw, if (sni.isNotEmpty()) sni else connectHost, connectPort, true) as SSLSocket
+            if (sni.isNotEmpty()) {
+                val p = ssl.sslParameters
+                p.serverNames = listOf(SNIHostName(sni))
+                ssl.sslParameters = p
             }
-            val open = packageManager.getLaunchIntentForPackage(packageName)
-            val pi = if (open != null) PendingIntent.getActivity(
-                this, 0, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-            ) else null
-            val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, chId)
-                    else @Suppress("DEPRECATION") Notification.Builder(this)
-            b.setContentTitle("KAMER VPN")
-                .setContentText(text)
-                .setSmallIcon(applicationInfo.icon)
-                .setOngoing(true)
-            if (pi != null) b.setContentIntent(pi)
-            val n = b.build()
-            if (Build.VERSION.SDK_INT >= 34) {
-                startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
-            } else {
-                startForeground(1, n)
+            ssl.soTimeout = 12000
+            ssl.startHandshake()
+            sock = ssl
+        }
+        socket = sock
+        val out = sock.getOutputStream()
+        val pin = PushbackInputStream(sock.getInputStream(), 65536)
+
+        if (payload.isNotBlank()) {
+            val text = expand(payload)
+            val parts = text.split("[split]")
+            for ((i, p) in parts.withIndex()) {
+                if (p.isNotEmpty()) {
+                    out.write(p.toByteArray(Charsets.ISO_8859_1))
+                    out.flush()
+                }
+                if (i < parts.size - 1) Thread.sleep(250)
             }
-        } catch (_: Throwable) {
-            // Si Android refuse le premier plan, le VPN fonctionne quand même.
         }
+        // Ignore les réponses HTTP (101, 200...) jusqu'à la bannière SSH.
+        sock.soTimeout = 15000
+        skipToSshBanner(pin)
+        sock.soTimeout = 0
+        input = pin
+        output = out
     }
 
-    private fun fail(msg: String, my: Int) {
-        if (!alive(my)) return
-        gen++
-        VpnState.error = msg
-        VpnState.phase = "error"
-        cleanup()
-        CrashReporter.clearStep()
-        stopSelf()
+    private fun expand(p: String): String {
+        val hostPort = "$payloadHost:$payloadPort"
+        return p
+            .replace("\\r\\n", "\r\n")
+            .replace("[crlf]", "\r\n")
+            .replace("[lfcr]", "\n\r")
+            .replace("[cr]", "\r")
+            .replace("[lf]", "\n")
+            .replace("[host_port]", hostPort)
+            .replace("[host]", payloadHost)
+            .replace("[port]", payloadPort.toString())
+            .replace("[protocol]", "HTTP/1.1")
+            .replace("[ua]", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36")
     }
 
-    /** Arrêt demandé par l'utilisateur (peut être appelé depuis le thread principal). */
-    fun stopTunnel() {
-        gen++
-        VpnState.phase = "idle"
-        Thread {
-            cleanup()
-            CrashReporter.clearStep()
-            stopSelf()
-        }.start()
-    }
-
-    @Synchronized
-    private fun cleanup() {
-        if (hevStarted) {
-            try { TProxyService.TProxyStopService() } catch (_: Throwable) {}
-            hevStarted = false
+    private fun skipToSshBanner(pin: PushbackInputStream) {
+        val key = "SSH-".toByteArray()
+        val acc = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(4096)
+        while (acc.size() < 60000) {
+            val n = pin.read(buf)
+            if (n < 0) throw java.io.IOException("Le serveur a fermé la connexion avant la bannière SSH (payload / hôte incorrect ?).")
+            acc.write(buf, 0, n)
+            val all = acc.toByteArray()
+            val idx = indexOf(all, key)
+            if (idx >= 0) {
+                pin.unread(all, idx, all.size - idx)
+                return
+            }
         }
-        try { tun?.close() } catch (_: Throwable) {}
-        tun = null
-        try { socks?.stop() } catch (_: Throwable) {}
-        socks = null
-        try { ssh?.close() } catch (_: Throwable) {}
-        ssh = null
-        try { xray?.stop() } catch (_: Throwable) {}
-        xray = null
+        throw java.io.IOException("Pas de bannière SSH reçue : vérifiez le payload et l'hôte.")
     }
 
-    override fun onRevoke() {
-        stopTunnel()
-        super.onRevoke()
+    private fun indexOf(h: ByteArray, k: ByteArray): Int {
+        outer@ for (i in 0..h.size - k.size) {
+            for (j in k.indices) if (h[i + j] != k[j]) continue@outer
+            return i
+        }
+        return -1
     }
 
-    override fun onDestroy() {
-        if (instance === this) instance = null
-        super.onDestroy()
+    override fun getInputStream(): InputStream? = input
+    override fun getOutputStream(): OutputStream? = output
+    override fun getSocket(): Socket? = socket
+    override fun close() {
+        try { socket?.close() } catch (_: Throwable) {}
     }
 }
