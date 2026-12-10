@@ -49,6 +49,13 @@ class MainActivity : FlutterActivity() {
                     }
                     "getStats" -> result.success(VpnState.snapshot())
                     "lastCrash" -> result.success(CrashReporter.takeReport())
+                    "hardwareId" -> {
+                        // Identifiant Android stable (ne change pas à la réinstallation)
+                        val id = try {
+                            android.provider.Settings.Secure.getString(contentResolver, android.provider.Settings.Secure.ANDROID_ID)
+                        } catch (e: Exception) { null }
+                        result.success(if (id.isNullOrBlank()) null else "AID-$id")
+                    }
                     "deviceModel" -> {
                         // Marque + modèle du téléphone, ex. « Tecno KI5k »
                         val brand = (android.os.Build.MANUFACTURER ?: "").trim()
