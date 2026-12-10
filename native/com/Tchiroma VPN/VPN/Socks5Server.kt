@@ -84,23 +84,27 @@ class Socks5Server(private val ssh: SshTunnel, private val port: Int) {
     }
 
     private fun doConnect(c: Socket, i: InputStream, o: OutputStream, host: String, p: Int) {
+        // Réponse immédiate (optimiste) : on gagne un aller-retour par connexion.
+        reply(o, 0)
         val ch = ssh.session.openChannel("direct-tcpip") as ChannelDirectTCPIP
         ch.setHost(host)
         ch.setPort(p)
-        val cin = ch.inputStream
+        // Sens serveur -> appli : JSch écrit directement dans la socket (pas de tube intermédiaire).
+        // Quand le serveur ferme, JSch ferme aussi la socket (sinon l'appli attendrait pour rien).
+        ch.setOutputStream(o, false)
         val cout = ch.outputStream
         try {
             ch.connect(15000)
         } catch (e: Throwable) {
-            reply(o, 5); return
+            return
         }
-        reply(o, 0)
-        if (pool.isShutdown) { try { ch.disconnect() } catch (_: Throwable) {}; return }
-        pool.execute {
-            try { copy(i, cout) } catch (_: Throwable) {}
-            try { cout.close() } catch (_: Throwable) {}
+        try { copy(i, cout) } catch (_: Throwable) {}
+        try { cout.close() } catch (_: Throwable) {}
+        // Laisse finir la réception (demi-fermeture) au plus 20 s.
+        val end = System.currentTimeMillis() + 20000
+        while (!ch.isClosed && !c.isClosed && System.currentTimeMillis() < end) {
+            try { Thread.sleep(100) } catch (_: InterruptedException) { break }
         }
-        try { copy(cin, o) } catch (_: Throwable) {}
         try { ch.disconnect() } catch (_: Throwable) {}
     }
 
@@ -154,7 +158,29 @@ class Socks5Server(private val ssh: SshTunnel, private val port: Int) {
         }
     }
 
+    private class DnsEntry(val answer: ByteArray, val until: Long)
+    private val dnsCache = java.util.concurrent.ConcurrentHashMap<String, DnsEntry>()
+
     private fun dnsOverTcp(host: String, q: ByteArray): ByteArray? {
+        if (q.size < 12) return null
+        val key = android.util.Base64.encodeToString(q, 2, q.size - 2, android.util.Base64.NO_WRAP)
+        val now = System.currentTimeMillis()
+        dnsCache[key]?.let { e ->
+            if (e.until > now) {
+                val a = e.answer.copyOf()
+                a[0] = q[0]; a[1] = q[1] // même identifiant que la question
+                return a
+            }
+        }
+        val ans = dnsQuery(host, q) ?: return null
+        if (ans.size >= 12 && (ans[3].toInt() and 0x0f) == 0) {
+            if (dnsCache.size > 2000) dnsCache.clear()
+            dnsCache[key] = DnsEntry(ans, now + 120_000)
+        }
+        return ans
+    }
+
+    private fun dnsQuery(host: String, q: ByteArray): ByteArray? {
         val ch = ssh.session.openChannel("direct-tcpip") as ChannelDirectTCPIP
         ch.setHost(host)
         ch.setPort(53)
