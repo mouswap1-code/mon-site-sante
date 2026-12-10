@@ -61,7 +61,6 @@ class TchiromaVpnService : VpnService() {
                     ssh = t
                     t.connect()
                     if (!alive(my)) return
-                    VpnState.pingMs = t.connectMs
                     CrashReporter.step("démarrage du proxy SOCKS local")
                     val s = Socks5Server(t, SOCKS_PORT)
                     socks = s
@@ -141,9 +140,12 @@ class TchiromaVpnService : VpnService() {
     }
 
     private fun monitor(my: Int) {
+        var tick = 0
         while (alive(my)) {
             try { Thread.sleep(1000) } catch (_: InterruptedException) { return }
             if (!alive(my)) return
+            if (tick % 10 == 1) startPing(my) // vrai ping toutes les 10 s
+            tick++
             val st = try { TProxyService.TProxyGetStats() } catch (_: Throwable) { null }
             if (st != null && st.size >= 4) {
                 VpnState.tx = st[1]
@@ -158,6 +160,54 @@ class TchiromaVpnService : VpnService() {
         }
     }
 
+    @Volatile private var pinging = false
+
+    /**
+     * Vrai ping : une petite requête HTTP (réponse 204 vide) envoyée À TRAVERS le tunnel,
+     * comme le « délai réel » de v2rayNG. Mesure le temps aller-retour complet.
+     */
+    private fun startPing(my: Int) {
+        if (pinging) return
+        pinging = true
+        Thread {
+            try {
+                val ms = measurePing()
+                if (alive(my) && ms > 0) VpnState.pingMs = ms
+            } catch (_: Throwable) {
+            } finally {
+                pinging = false
+            }
+        }.also { it.isDaemon = true; it.start() }
+    }
+
+    private fun measurePing(): Int {
+        val host = "www.gstatic.com"
+        java.net.Socket().use { s ->
+            s.soTimeout = 8000
+            s.tcpNoDelay = true
+            s.connect(java.net.InetSocketAddress("127.0.0.1", SOCKS_PORT), 2000)
+            val i = java.io.DataInputStream(s.getInputStream())
+            val o = s.getOutputStream()
+            val t0 = System.nanoTime()
+            o.write(byteArrayOf(5, 1, 0)); o.flush()
+            i.readFully(ByteArray(2))
+            val h = host.toByteArray()
+            o.write(byteArrayOf(5, 1, 0, 3, h.size.toByte()) + h + byteArrayOf(0, 80))
+            o.flush()
+            val r = ByteArray(4); i.readFully(r)
+            if (r[1].toInt() != 0) return -1
+            when (r[3].toInt()) {
+                1 -> i.readFully(ByteArray(6))
+                4 -> i.readFully(ByteArray(18))
+                3 -> i.readFully(ByteArray(i.readUnsignedByte() + 2))
+            }
+            o.write("GET /generate_204 HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n".toByteArray())
+            o.flush()
+            if (i.read() < 0) return -1 // premier octet de la réponse
+            return ((System.nanoTime() - t0) / 1_000_000).toInt().coerceIn(1, 9999)
+        }
+    }
+
     private fun reconnectSsh(t: SshTunnel, my: Int): Boolean {
         goForeground("Reconnexion…")
         for (i in 1..4) {
@@ -165,7 +215,6 @@ class TchiromaVpnService : VpnService() {
             try {
                 t.close()
                 t.connect()
-                VpnState.pingMs = t.connectMs
                 goForeground("Connecté")
                 return true
             } catch (_: Throwable) {
