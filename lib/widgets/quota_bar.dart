@@ -15,7 +15,61 @@ String formatGo(double go) {
 class QuotaBar extends StatelessWidget {
   final ServerQuotaState state;
 
-  const QuotaBar({super.key, required this.state});
+  /// true = style simple (liste des serveurs) : fine barre + texte.
+  final bool compact;
+
+  const QuotaBar({super.key, required this.state, this.compact = false});
+
+  Color get _simpleColor {
+    if (!state.available || state.fraction >= 0.9) return TchiromaColors.danger;
+    if (state.fraction >= 0.7) return TchiromaColors.warning;
+    return TchiromaColors.accentCyan;
+  }
+
+  Widget _buildCompact() {
+    const small = TextStyle(fontSize: 11.5, color: TchiromaColors.textSecondary);
+    final exp = state.expiresAt;
+    final expText = exp == null
+        ? 'Sans date limite'
+        : '${state.isExpired ? 'Expiré le' : 'Expire le'} ${DateFormat('dd/MM/yyyy').format(exp.toLocal())}';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (!state.unlimited) ...[
+          ClipRRect(
+            borderRadius: BorderRadius.circular(6),
+            child: LinearProgressIndicator(
+              value: state.fraction,
+              minHeight: 7,
+              color: _simpleColor,
+              backgroundColor: const Color.fromRGBO(255, 255, 255, 0.08),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Expanded(child: Text('Utilisé ${formatGo(state.usedGo)}', style: small)),
+              Text(
+                state.isExhausted
+                    ? 'Quota épuisé'
+                    : 'Restant ${formatGo(state.remainingGo)} / ${formatGo(state.quotaGo)}',
+                style: small.copyWith(
+                  color: state.isExhausted ? TchiromaColors.danger : null,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+        ] else
+          Text('Données illimitées · ${formatGo(state.usedGo)} utilisés', style: small),
+        const SizedBox(height: 3),
+        Text(
+          expText,
+          style: small.copyWith(color: state.isExpired ? TchiromaColors.danger : null),
+        ),
+      ],
+    );
+  }
 
   List<Color> get _colors {
     if (!state.available || state.fraction >= 0.9) {
@@ -24,7 +78,7 @@ class QuotaBar extends StatelessWidget {
     if (state.fraction >= 0.7) {
       return const [Color(0xFFFACC15), Color(0xFFF59E0B)];
     }
-    return const [Color(0xFF22D3EE), Color(0xFF10B981)];
+    return const [Color(0xFFFBE7A1), Color(0xFFD9A441)];
   }
 
   Widget _value(String label, String value, {Color? color, CrossAxisAlignment align = CrossAxisAlignment.start}) {
@@ -55,6 +109,7 @@ class QuotaBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (compact) return _buildCompact();
     final colors = _colors;
     final exp = state.expiresAt;
     final expText = exp == null
@@ -88,7 +143,7 @@ class QuotaBar extends StatelessWidget {
                     style: const TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w800,
-                      color: Colors.white,
+                      color: Color(0xFF2A1B0C),
                     ),
                   ),
                 ),
@@ -145,15 +200,20 @@ class QuotaBar extends StatelessWidget {
                   'Forfait ${formatGo(state.quotaGo)}',
                   style: const TextStyle(fontSize: 11.5, color: TchiromaColors.textSecondary),
                 ),
+                const SizedBox(width: 10),
                 const Spacer(),
                 Icon(Icons.event_rounded, size: 13,
                     color: state.isExpired ? TchiromaColors.danger : TchiromaColors.textSecondary),
                 const SizedBox(width: 4),
-                Text(
-                  expText,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: state.isExpired ? TchiromaColors.danger : TchiromaColors.textSecondary,
+                Flexible(
+                  child: Text(
+                    expText,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: state.isExpired ? TchiromaColors.danger : TchiromaColors.textSecondary,
+                    ),
                   ),
                 ),
               ],
@@ -165,11 +225,11 @@ class QuotaBar extends StatelessWidget {
                   padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(20),
-                    gradient: const LinearGradient(colors: [Color(0xFF22D3EE), Color(0xFF6366F1)]),
+                    gradient: const LinearGradient(colors: [Color(0xFFFBE7A1), Color(0xFFD9A441)]),
                   ),
                   child: const Text(
                     '∞ ILLIMITÉ',
-                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.white),
+                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Color(0xFF2A1B0C)),
                   ),
                 ),
                 const SizedBox(width: 10),
