@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../services/supabase_service.dart';
 import '../services/vpn_engine_service.dart';
 import '../config/app_info.dart';
+import '../theme/kamer_design.dart';
 import '../theme/tchiroma_theme.dart';
 import '../widgets/social_buttons.dart';
 
@@ -95,18 +96,9 @@ class _ActivationScreenState extends State<ActivationScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  const Center(child: TchiromaShieldLogo(size: 82)),
+                  const Center(child: TchiromaShieldLogo(size: 96)),
                   const SizedBox(height: 18),
-                  const Text(
-                    AppInfo.name,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 26,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 1.4,
-                      color: TchiromaColors.textPrimary,
-                    ),
-                  ),
+                  Center(child: KvGoldText(AppInfo.name, style: Kv.c(28, ls: 3))),
                   const SizedBox(height: 8),
                   const Text(
                     'Connectez votre appareil au réseau sécurisé ${AppInfo.name} avec votre code d\'activation.',
