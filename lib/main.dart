@@ -173,9 +173,14 @@ class _SplashViewState extends State<SplashView>
   Widget build(BuildContext context) {
     final fade = CurvedAnimation(parent: _c, curve: Curves.easeOut);
     return Scaffold(
-      body: TchiromaBackground(
-        child: SafeArea(
-          child: Column(
+      backgroundColor: TchiromaColors.background,
+      body: SizedBox.expand(
+        child: TchiromaBackground(
+          child: SafeArea(
+            child: SizedBox(
+              width: double.infinity,
+              child: Column(
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               const Spacer(flex: 3),
               FadeTransition(
@@ -251,6 +256,8 @@ class _SplashViewState extends State<SplashView>
               ),
               const SizedBox(height: 28),
             ],
+          ),
+            ),
           ),
         ),
       ),
