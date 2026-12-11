@@ -535,9 +535,21 @@ class VpnEngineService extends ChangeNotifier {
       }
     } else {
       _accessMessage = result.message;
+      final active = _activeServerId;
+      final onFree = active != null && (_session?.isFreeExtra(active) ?? false);
       if (_status == VpnTunnelStatus.connected) {
-        await _handleForcedTermination(result.message);
-        return;
+        if (onFree && result.status != SyncStatus.blocked) {
+          // Abonnement expiré/épuisé mais connecté au serveur gratuit : on continue
+          // tant qu'il reste des Mo gratuits aujourd'hui.
+          final q = _session!.quotaState(active);
+          if (!q.available) {
+            await _handleForcedTermination(_quotaCutMessage(q));
+            return;
+          }
+        } else {
+          await _handleForcedTermination(result.message);
+          return;
+        }
       }
     }
     notifyListeners();
@@ -575,7 +587,8 @@ class VpnEngineService extends ChangeNotifier {
   /// à zéro dans l'appli, même sans internet (le panel fait de même de son côté).
   bool _rollFreeDay() {
     final s = _session;
-    if (s == null || !s.code.isFree) return false;
+    if (s == null) return false;
+    if (!s.code.isFree) return _rollFreeExtras(s);
     final at = s.code.freeResetsAt;
     final now = DateTime.now();
     if (at == null || now.isBefore(at)) return false;
@@ -592,6 +605,31 @@ class VpnEngineService extends ChangeNotifier {
       _syncStatus = SyncStatus.ok;
       _accessMessage = null;
     }
+    _savePending();
+    _supabaseService.saveSession(_session!);
+    return true;
+  }
+
+  /// Client avec code : remet à zéro le compteur des serveurs gratuits offerts.
+  bool _rollFreeExtras(ClientSession s) {
+    final at = s.code.freeResetsAt;
+    final now = DateTime.now();
+    if (at == null || now.isBefore(at) || !s.servers.any((x) => x.isFreeServer)) return false;
+    var next = at;
+    while (!now.isBefore(next)) {
+      next = next.add(const Duration(days: 1));
+    }
+    final usage = Map<String, double>.from(s.device.serverUsage);
+    for (final x in s.servers) {
+      if (x.isFreeServer) {
+        usage.remove(x.id);
+        _pendingGb.remove(x.id);
+      }
+    }
+    _session = s.copyWith(
+      code: s.code.withFreeResetsAt(next, usedMb: 0),
+      device: s.device.copyWith(serverUsage: usage),
+    );
     _savePending();
     _supabaseService.saveSession(_session!);
     return true;
@@ -668,19 +706,21 @@ class VpnEngineService extends ChangeNotifier {
       // si le panel a bloqué l'accès, le tunnel est coupé aussitôt.
       final cur = _session;
       if (cur == null) return;
-      if (cur.code.isExpired) {
+      // Serveur gratuit offert en plus : utilisable même si l'abonnement est expiré.
+      final freeExtra = _selectedServer != null && cur.isFreeExtra(_selectedServer!.id);
+      if (!freeExtra && cur.code.isExpired) {
         _status = VpnTunnelStatus.error;
         _errorMessage = 'Votre code a expiré.';
         notifyListeners();
         return;
       }
-      if (cur.device.isExpired) {
+      if (!freeExtra && cur.device.isExpired) {
         _status = VpnTunnelStatus.error;
         _errorMessage = 'L\'abonnement de cet appareil a expiré.';
         notifyListeners();
         return;
       }
-      if (_syncStatus != SyncStatus.ok && _accessMessage != null) {
+      if (!freeExtra && _syncStatus != SyncStatus.ok && _accessMessage != null) {
         // Accès suspendu lors de la dernière synchro : on revérifie d'abord.
         bool ok = false;
         try {
@@ -732,7 +772,7 @@ class VpnEngineService extends ChangeNotifier {
             'serverId': server.id,
             // Garde-fous appliqués par le service même si l'appli est fermée
             'bytesLimit': qs.unlimited ? 0 : (qs.remainingGo * 1024 * 1024 * 1024).round(),
-            'expiresAtMs': _limitDate(_session!, qs)?.millisecondsSinceEpoch ?? 0,
+            'expiresAtMs': freeExtra ? 0 : (_limitDate(_session!, qs)?.millisecondsSinceEpoch ?? 0),
           }),
         });
       } on PlatformException catch (e) {
