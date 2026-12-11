@@ -55,6 +55,31 @@ class SupabaseService {
 
   static const MethodChannel _native = MethodChannel('com.tchiroma.vpn/engine');
 
+  /// Marque les valeurs chiffrées dans les préférences.
+  static const String _encPrefix = 'enc1:';
+
+  /// Chiffre une valeur sensible avec la clé de l'Android Keystore avant de la
+  /// garder sur le téléphone. Si le chiffrement échoue (vieux téléphone), on
+  /// garde l'ancien comportement (en clair) pour ne pas bloquer l'utilisateur.
+  Future<String> _protect(String plain) async {
+    try {
+      final blob = await _native.invokeMethod<String>('secEncrypt', {'data': plain});
+      if (blob != null && blob.isNotEmpty) return _encPrefix + blob;
+    } catch (_) {}
+    return plain;
+  }
+
+  /// Déchiffre une valeur lue depuis les préférences (gère l'ancien format clair).
+  Future<String?> _unprotect(String? stored) async {
+    if (stored == null) return null;
+    if (!stored.startsWith(_encPrefix)) return stored; // ancien format en clair
+    try {
+      return await _native.invokeMethod<String>('secDecrypt', {'data': stored.substring(_encPrefix.length)});
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Indique si le tunnel VPN est actif : les requêtes passent alors par lui
   /// (sinon elles partiraient sans forfait et échoueraient).
   bool Function()? tunnelActive;
@@ -126,9 +151,9 @@ class SupabaseService {
 
   Future<ClientSession?> restoreSavedSession() async {
     final prefs = await SharedPreferences.getInstance();
-    final codeRaw = prefs.getString(_prefCodeJson);
-    final deviceRaw = prefs.getString(_prefDeviceJson);
-    final serversRaw = prefs.getString(_prefServersJson);
+    final codeRaw = await _unprotect(prefs.getString(_prefCodeJson));
+    final deviceRaw = await _unprotect(prefs.getString(_prefDeviceJson));
+    final serversRaw = await _unprotect(prefs.getString(_prefServersJson));
     final isDemo = prefs.getBool(_prefIsDemo) ?? false;
     final pending = prefs.getBool(_prefPendingActivation) ?? false;
 
@@ -161,11 +186,12 @@ class SupabaseService {
 
   Future<void> saveSession(ClientSession session) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_prefCodeJson, jsonEncode(session.code.toJson()));
-    await prefs.setString(_prefDeviceJson, jsonEncode(session.device.toJson()));
+    await prefs.setString(_prefCodeJson, await _protect(jsonEncode(session.code.toJson())));
+    await prefs.setString(_prefDeviceJson, await _protect(jsonEncode(session.device.toJson())));
+    // Les identifiants serveur (SSH, SNI, payload, Xray) sont chiffrés sur le téléphone.
     await prefs.setString(
       _prefServersJson,
-      jsonEncode(session.servers.map((s) => s.toJson()).toList()),
+      await _protect(jsonEncode(session.servers.map((s) => s.toJson()).toList())),
     );
     await prefs.setBool(_prefIsDemo, session.isDemo);
     await prefs.setBool(_prefPendingActivation, session.pendingActivation);
@@ -247,12 +273,18 @@ class SupabaseService {
     required int versionCode,
     required String versionName,
     String? kind,
+    String? signature,
+    bool? rooted,
+    String? secTag,
   }) async {
     return _rpc('app_config', {
       'p_device_id': await getOrCreateDeviceId(),
       'p_version_code': versionCode,
       'p_version_name': versionName,
       'p_kind': kind,
+      'p_signature': signature,
+      'p_rooted': rooted,
+      'p_sec_tag': secTag,
     });
   }
 
@@ -528,257 +560,4 @@ class SupabaseService {
     }
   }
 
-  Future<ClientSession> activateCode(String rawCode) async {
-    if (isOfflineKey(rawCode)) return importOfflineKey(rawCode);
-    final normalized = rawCode.trim().toUpperCase();
-    if (normalized.isEmpty) {
-      throw const SupabaseException('Veuillez saisir un code d\'activation.');
-    }
-
-    final deviceId = await getOrCreateDeviceId();
-
-    if (normalized == demoCode) {
-      final demoSession = _buildDemoSession(deviceId);
-      await saveSession(demoSession);
-      return demoSession;
-    }
-
-    final body = <String, dynamic>{
-      'p_code': normalized,
-      'p_device_id': deviceId,
-      'p_device_name': await _deviceDisplayName(),
-    };
-    final hw = await _hardwareId();
-    Map<String, dynamic> reply;
-    try {
-      reply = await _rpc('app_activate', hw == null ? body : {...body, 'p_hw_id': hw});
-    } on SupabaseException catch (e) {
-      // Panel pas encore mis à jour (partie 7 non exécutée) : ancien format.
-      if (hw == null || !e.message.startsWith('Fonction Supabase introuvable')) rethrow;
-      reply = await _rpc('app_activate', body);
-    }
-    final result = _parseResult(reply);
-
-    final session = result.session;
-    if (!result.isOk || session == null) {
-      throw SupabaseException(result.message);
-    }
-    if (session.servers.isEmpty) {
-      throw const SupabaseException(
-        'Aucun serveur VPN n\'est associé à ce code.',
-      );
-    }
-
-    await saveSession(session);
-    // Récupère aussi les serveurs gratuits offerts en plus (si activés).
-    try {
-      final r = await syncSession(session);
-      if (r.isOk && r.session != null && r.session!.servers.isNotEmpty) return r.session!;
-    } catch (_) {}
-    return session;
-  }
-
-  /// Synchronise l'état avec le panel : blocage, désactivation, expiration,
-  /// quota, suppression, serveurs. `deltaGb` = consommation depuis la
-  /// dernière synchro (ajoutée côté serveur, sans écraser le panel).
-  Future<SyncResult> syncSession(
-    ClientSession current, {
-    double deltaGb = 0,
-    String? serverId,
-  }) async {
-    if (current.isDemo) {
-      return SyncResult(SyncStatus.ok, current);
-    }
-
-    // Forfait gratuit quotidien : compteur du jour côté panel.
-    if (current.code.isFree) {
-      final r = _parseResult(await _rpc('app_free', {
-        'p_device_id': current.device.deviceId,
-        'p_hw_id': await _hardwareId(),
-        'p_device_name': await _deviceDisplayName(),
-        'p_delta_mb': double.parse((deltaGb * 1024).toStringAsFixed(4)),
-      }));
-      if (r.session != null) await saveSession(r.session!);
-      return r;
-    }
-
-    // Conso sur un serveur GRATUIT offert en plus de l'abonnement :
-    // elle va au compteur gratuit du jour, pas sur l'abonnement.
-    var subDelta = deltaGb;
-    final onFreeExtra = serverId != null && current.isFreeExtra(serverId);
-    if (onFreeExtra && deltaGb > 0) {
-      await _rpc('app_free', {
-        'p_device_id': current.device.deviceId,
-        'p_hw_id': await _hardwareId(),
-        'p_device_name': await _deviceDisplayName(),
-        'p_delta_mb': double.parse((deltaGb * 1024).toStringAsFixed(4)),
-      });
-      subDelta = 0;
-    }
-
-    final body = <String, dynamic>{
-      'p_code': current.code.code,
-      'p_device_id': current.device.deviceId,
-      'p_delta_gb': double.parse(subDelta.toStringAsFixed(6)),
-      'p_server_id': onFreeExtra ? null : serverId,
-    };
-    Map<String, dynamic> reply;
-    if (_freeExtrasUnsupported) {
-      reply = await _rpc('app_sync', body);
-    } else {
-      try {
-        reply = await _rpc('app_sync', {...body, 'p_free': true});
-      } on SupabaseException catch (e) {
-        // Partie 9 pas encore exécutée dans Supabase : ancien format.
-        if (!e.message.startsWith('Fonction Supabase introuvable')) rethrow;
-        _freeExtrasUnsupported = true;
-        reply = await _rpc('app_sync', body);
-      }
-    }
-    final result = _parseResult(reply);
-
-    final session = result.session;
-    if (session != null) {
-      await saveSession(session);
-    }
-    return result;
-  }
-
-  ClientSession _buildDemoSession(String deviceId) {
-    final expiry = DateTime.now().add(const Duration(days: 30));
-    final code = ActivationCode(
-      id: 'demo-code-01',
-      code: demoCode,
-      nom: 'Pass VIP Multi-Protocoles',
-      actif: true,
-      isUsed: true,
-      deviceActivatedId: deviceId,
-      expiresAt: expiry,
-      configs: [
-        ServerConfigQuota(
-          serverId: 'srv-fr-v2ray',
-          jours: 30,
-          quotaGo: 50,
-          expiresAt: expiry,
-        ),
-        ServerConfigQuota(
-          serverId: 'srv-de-ssh',
-          jours: 30,
-          quotaGo: 50,
-          expiresAt: expiry,
-        ),
-        ServerConfigQuota(
-          serverId: 'srv-us-slowdns',
-          jours: 30,
-          quotaGo: 25,
-          expiresAt: expiry,
-        ),
-        ServerConfigQuota(
-          serverId: 'srv-sg-hysteria',
-          jours: 30,
-          quotaGo: 50,
-          expiresAt: expiry,
-        ),
-      ],
-    );
-
-    final device = DeviceRecord(
-      id: 'demo-device-01',
-      deviceId: deviceId,
-      nom: _deviceModel ?? 'Téléphone Android',
-      codesId: code.id,
-      lastSeen: DateTime.now().toUtc(),
-      dataUsedGb: 1.42,
-      bloque: false,
-    );
-
-    const servers = [
-      VpnServer(
-        id: 'srv-fr-v2ray',
-        nom: 'Paris Premium WS',
-        type: 'V2Ray',
-        data: {
-          'Flag': '🇫🇷',
-          'ServerIP': 'fr1.tchiroma.net',
-          'ServerPort': '443',
-          'wsHost': 'cdn-fr.tchiroma.net',
-          'wsPort': '443',
-          'wsPath': '/tchiroma-ws',
-          'SNI': 'cdn-fr.tchiroma.net',
-          'ServerUser': 'b8f4e2a1-9c12-4d34-9b10-tchiroma0001',
-        },
-      ),
-      VpnServer(
-        id: 'srv-de-ssh',
-        nom: 'Francfort SSH + SSL',
-        type: 'SSH',
-        data: {
-          'Flag': '🇩🇪',
-          'ServerIP': 'de1.tchiroma.net',
-          'ServerPort': '22',
-          'SSLPort': '443',
-          'SNI': 'm.google.com',
-          'ServerUser': 'tch_vip01',
-          'ServerPass': '••••••••',
-          'Payload':
-              'GET wss://[host]/ HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]',
-        },
-      ),
-      VpnServer(
-        id: 'srv-us-slowdns',
-        nom: 'New York SlowDNS',
-        type: 'SlowDNS',
-        data: {
-          'Flag': '🇺🇸',
-          'ServerIP': 'us1.tchiroma.net',
-          'ServerPort': '5300',
-          'SlowDns': 'ns1.tchiroma.net',
-          'ServerUser': 'tch_dns01',
-          'ServerPass': '••••••••',
-        },
-      ),
-      VpnServer(
-        id: 'srv-sg-hysteria',
-        nom: 'Singapour Hysteria UDP',
-        type: 'Hysteria',
-        data: {
-          'Flag': '🇸🇬',
-          'ServerIP': 'sg1.tchiroma.net',
-          'ServerPort': '36712',
-          'SNI': 'bing.com',
-          'ServerUser': 'tch_hy_auth_9981',
-        },
-      ),
-    ];
-
-    return ClientSession(
-      code: code,
-      device: device,
-      servers: servers,
-      isDemo: true,
-    );
-  }
-}
-
-
-class _HttpReply {
-  final int statusCode;
-  final String body;
-  final String? date; // heure du serveur (en-tête HTTP « Date »)
-  const _HttpReply(this.statusCode, this.body, [this.date]);
-}
-
-/// Offre du forfait gratuit quotidien.
-class FreeOffer {
-  final double dailyMb;
-  final List<String> serverNames;
-  final String? message;
-  final bool fromCache; // offre gardée sur le téléphone (pas d'internet)
-
-  const FreeOffer({required this.dailyMb, required this.serverNames, this.message, this.fromCache = false});
-
-  String get label {
-    final mb = dailyMb % 1 == 0 ? dailyMb.toStringAsFixed(0) : dailyMb.toStringAsFixed(1);
-    return '$mb Mo / jour';
-  }
-}
+ 
