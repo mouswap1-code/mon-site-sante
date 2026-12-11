@@ -391,37 +391,77 @@ class SupabaseService {
     return session;
   }
 
-  /// Offre gratuite affichée sur l'écran d'activation (null = pas d'offre).
-  Future<FreeOffer?> freeOffer() async {
-    try {
-      final m = await _rpc('app_free_info', const {});
-      if (m['enabled'] != true) return null;
-      final names = <String>[];
-      final raw = m['servers'];
-      if (raw is List) {
-        for (final e in raw) {
-          if (e is Map && e['nom'] != null) names.add(e['nom'].toString());
-        }
+  static const String _prefFreeOffer = 'kamer_free_offer';
+
+  FreeOffer? _offerFrom(Map<String, dynamic> m, {required bool cached}) {
+    if (m['enabled'] != true) return null;
+    final names = <String>[];
+    final raw = m['servers'];
+    if (raw is List) {
+      for (final e in raw) {
+        if (e is Map && e['nom'] != null) names.add(e['nom'].toString());
       }
-      return FreeOffer(
-        dailyMb: double.tryParse((m['daily_mb'] ?? '0').toString()) ?? 0,
-        serverNames: names,
-        message: (m['message'] == null || m['message'].toString().trim().isEmpty) ? null : m['message'].toString(),
-      );
+    }
+    return FreeOffer(
+      dailyMb: double.tryParse((m['daily_mb'] ?? '0').toString()) ?? 0,
+      serverNames: names,
+      message: (m['message'] == null || m['message'].toString().trim().isEmpty) ? null : m['message'].toString(),
+      fromCache: cached,
+    );
+  }
+
+  /// Dernière offre gratuite connue (gardée sur le téléphone), même sans internet.
+  Future<FreeOffer?> cachedFreeOffer() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_prefFreeOffer);
+      if (raw == null) return null;
+      return _offerFrom(Map<String, dynamic>.from(jsonDecode(raw) as Map), cached: true);
     } catch (_) {
       return null;
     }
   }
 
+  /// Offre gratuite affichée sur l'écran d'activation (null = pas d'offre).
+  /// Sans internet : la dernière offre connue est renvoyée.
+  Future<FreeOffer?> freeOffer() async {
+    Map<String, dynamic> m;
+    try {
+      m = await _rpc('app_free_info', const {});
+    } catch (_) {
+      return cachedFreeOffer();
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (m['enabled'] == true) {
+        await prefs.setString(_prefFreeOffer, jsonEncode(m));
+      } else {
+        await prefs.remove(_prefFreeOffer); // gratuit désactivé dans le panel
+      }
+    } catch (_) {}
+    return _offerFrom(m, cached: false);
+  }
+
   /// Démarre le forfait gratuit quotidien (sans code).
+  /// Sans internet : démarre avec la dernière offre connue ; le panel vérifie
+  /// dès que le VPN est connecté (le gratuit passe par le tunnel).
   Future<ClientSession> activateFree() async {
     final deviceId = await getOrCreateDeviceId();
-    final result = _parseResult(await _rpc('app_free', {
-      'p_device_id': deviceId,
-      'p_hw_id': await _hardwareId(),
-      'p_device_name': await _deviceDisplayName(),
-      'p_delta_mb': 0,
-    }));
+    Map<String, dynamic> reply;
+    try {
+      reply = await _rpc('app_free', {
+        'p_device_id': deviceId,
+        'p_hw_id': await _hardwareId(),
+        'p_device_name': await _deviceDisplayName(),
+        'p_delta_mb': 0,
+      });
+    } on SupabaseException catch (e) {
+      if (!e.message.startsWith('Impossible de joindre')) rethrow;
+      final offline = await _offlineFreeSnapshot(deviceId);
+      if (offline == null) rethrow;
+      reply = offline;
+    }
+    final result = _parseResult(reply);
     final session = result.session;
     // « quota » est accepté : l'appli affiche alors l'heure du renouvellement.
     if (session == null || (result.status != SyncStatus.ok && result.status != SyncStatus.quota)) {
@@ -432,6 +472,60 @@ class SupabaseService {
     }
     await saveSession(session);
     return session;
+  }
+
+  /// Session gratuite construite avec l'offre gardée sur le téléphone.
+  Future<Map<String, dynamic>?> _offlineFreeSnapshot(String deviceId) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_prefFreeOffer);
+      if (raw == null) return null;
+      final m = Map<String, dynamic>.from(jsonDecode(raw) as Map);
+      final full = m['servers_full'];
+      if (m['enabled'] != true || full is! List || full.isEmpty) return null;
+      final daily = double.tryParse('${m['daily_mb'] ?? 150}') ?? 150;
+      // Heure du prochain renouvellement (heure fiable si connue)
+      DateTime? reset;
+      final cachedReset = DateTime.tryParse('${m['resets_at'] ?? ''}');
+      if (cachedReset != null) {
+        final now = TrustedClock.instance.now() ?? DateTime.now().toUtc();
+        var r = cachedReset;
+        while (!now.isBefore(r)) {
+          r = r.add(const Duration(days: 1));
+        }
+        reset = r;
+      }
+      return {
+        'status': 'ok',
+        'code': {
+          'id': 'free',
+          'code': 'KAMER-GRATUIT',
+          'nom': 'Forfait gratuit',
+          'actif': true,
+          'is_used': true,
+          'is_free': true,
+          'free_daily_mb': daily,
+          'free_used_mb': 0,
+          'free_resets_at': reset?.toUtc().toIso8601String(),
+          'free_message': m['message'],
+          'configs': [
+            for (final x in full)
+              if (x is Map) {'server_id': x['id'], 'jours': 1, 'quota_go': daily / 1024},
+          ],
+        },
+        'device': {
+          'device_id': deviceId,
+          'nom': await _deviceDisplayName(),
+          'code_id': 'free',
+          'data_used_gb': 0,
+          'server_usage': <String, dynamic>{},
+          'bloque': false,
+        },
+        'servers': full,
+      };
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<ClientSession> activateCode(String rawCode) async {
@@ -679,8 +773,9 @@ class FreeOffer {
   final double dailyMb;
   final List<String> serverNames;
   final String? message;
+  final bool fromCache; // offre gardée sur le téléphone (pas d'internet)
 
-  const FreeOffer({required this.dailyMb, required this.serverNames, this.message});
+  const FreeOffer({required this.dailyMb, required this.serverNames, this.message, this.fromCache = false});
 
   String get label {
     final mb = dailyMb % 1 == 0 ? dailyMb.toStringAsFixed(0) : dailyMb.toStringAsFixed(1);
