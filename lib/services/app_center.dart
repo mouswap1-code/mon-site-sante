@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'security_service.dart';
 import 'supabase_service.dart';
 
 /// Notification envoyée depuis le panel.
@@ -68,6 +69,10 @@ class AppCenter extends ChangeNotifier {
 
   int minVersion = 0;
   int latestVersion = 0;
+  int securityLevel = 1; // 0 off, 1 normal, 2 strict (réglé depuis le panel)
+
+  /// Protections natives (partagées avec le moteur VPN) pour remonter l'état.
+  SecurityService? security;
   String? latestName;
   String? updateUrl;
   String? updateMessage;
@@ -131,6 +136,8 @@ class AppCenter extends ChangeNotifier {
     latestName = m['latest_name'] as String?;
     updateUrl = m['update_url'] as String?;
     updateMessage = m['update_message'] as String?;
+    securityLevel = (m['security_level'] as num?)?.toInt() ?? securityLevel;
+    security?.level = securityLevel;
   }
 
   /// Interroge le panel (réglages de mise à jour + messages).
@@ -141,7 +148,27 @@ class AppCenter extends ChangeNotifier {
     try {
       final prefs = await SharedPreferences.getInstance();
       try {
-        final cfg = await _supabase.appConfig(versionCode: versionCode, versionName: versionName, kind: kind);
+        // On remonte au panel la signature de l'APK et l'état de sécurité
+        // (utile pour repérer les clones et les téléphones à risque).
+        String? sig;
+        bool? rooted;
+        String? tag;
+        final sec = security;
+        if (sec != null) {
+          sec.level = securityLevel;
+          final v = await sec.check();
+          rooted = v.rooted;
+          tag = v.tag;
+          sig = await sec.signature();
+        }
+        final cfg = await _supabase.appConfig(
+          versionCode: versionCode,
+          versionName: versionName,
+          kind: kind,
+          signature: sig,
+          rooted: rooted,
+          secTag: tag,
+        );
         _applyConfig(cfg);
         await prefs.setString(_prefConfig, jsonEncode(cfg));
         if (updateAvailable && !blocked && prefs.getInt(_prefSoftShown) != latestVersion) {
