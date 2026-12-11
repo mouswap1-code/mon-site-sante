@@ -171,8 +171,9 @@ class ConnectionScreen extends StatelessWidget {
     late final Color color;
     switch (s) {
       case VpnTunnelStatus.connected:
-        label = 'Protégé';
-        dot = Kv.green;
+        // Réseau mobile coupé un instant : le VPN reste actif et se reconnecte.
+        label = widget.vpnEngine.isReconnecting ? 'Reconnexion…' : 'Protégé';
+        dot = widget.vpnEngine.isReconnecting ? Kv.orange : Kv.green;
         color = Kv.goldLight;
         break;
       case VpnTunnelStatus.connecting:
