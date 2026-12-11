@@ -26,6 +26,12 @@ object VpnState {
     @Volatile var startedAt: Long = 0
         set(v) { field = v; save() }
     @Volatile private var heartbeat: Long = 0
+    // Reconnexion au serveur en cours (coupure du réseau mobile) : le VPN n'est pas arrêté.
+    @Volatile var reconnecting: Boolean = false
+        set(v) { field = v; save() }
+    // Signal de vie ancien (téléphone en veille, service endormi) : simple information,
+    // l'appli NE coupe PAS le VPN pour ça.
+    @Volatile var stale: Boolean = false
 
     fun init(ctx: Context) {
         if (file == null) file = File(ctx.filesDir, "vpn_state.json")
@@ -39,6 +45,7 @@ object VpnState {
         tx = 0
         rx = 0
         startedAt = 0
+        reconnecting = false
         muted = false
         save()
     }
@@ -59,6 +66,7 @@ object VpnState {
                 .put("serverId", serverId ?: JSONObject.NULL)
                 .put("startedAt", startedAt)
                 .put("ts", heartbeat)
+                .put("reconnecting", reconnecting)
             val tmp = File(f.path + ".tmp")
             tmp.writeText(j.toString())
             if (!tmp.renameTo(f)) f.writeText(j.toString())
@@ -81,8 +89,9 @@ object VpnState {
             serverId = if (j.isNull("serverId")) null else j.optString("serverId")
             startedAt = j.optLong("startedAt")
             heartbeat = j.optLong("ts")
-            // Service tué sans avoir pu l'écrire : l'état « running » n'est plus vrai.
-            if (phase == "running" && System.currentTimeMillis() - heartbeat > 8000) phase = "idle"
+            reconnecting = j.optBoolean("reconnecting", false)
+            // Signal de vie ancien : on le signale seulement (veille du téléphone).
+            stale = phase == "running" && System.currentTimeMillis() - heartbeat > 20000
         } catch (_: Throwable) {
         } finally {
             muted = false
@@ -99,6 +108,8 @@ object VpnState {
             "rx" to rx,
             "serverId" to serverId,
             "startedAt" to startedAt,
+            "reconnecting" to reconnecting,
+            "stale" to stale,
         )
     }
 }
