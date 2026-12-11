@@ -49,6 +49,24 @@ class MainActivity : FlutterActivity() {
                     }
                     "getStats" -> result.success(VpnState.snapshot())
                     "lastCrash" -> result.success(CrashReporter.takeReport())
+                    "clock" -> {
+                        // Chronomètre interne (non modifiable dans les réglages) + nombre de démarrages
+                        val boot = try {
+                            android.provider.Settings.Global.getInt(contentResolver, android.provider.Settings.Global.BOOT_COUNT)
+                        } catch (e: Exception) { -1 }
+                        result.success(mapOf("elapsed" to android.os.SystemClock.elapsedRealtime(), "boot" to boot))
+                    }
+                    "setRemaining" -> {
+                        // Met à jour la limite du tunnel en cours (forfait gratuit)
+                        try {
+                            val rem = (call.argument<Number>("remaining") ?: -1).toLong()
+                            startService(Intent(this, TchiromaVpnService::class.java)
+                                .setAction(TchiromaVpnService.ACTION_LIMIT).putExtra("remaining", rem))
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    }
                     "appVersion" -> {
                         // Numéro de version (le numéro du build GitHub) et nom (1.0.0)
                         try {
@@ -133,7 +151,8 @@ class MainActivity : FlutterActivity() {
                                 val stream = if (code >= 400) c.errorStream else c.inputStream
                                 val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
                                 c.disconnect()
-                                runOnUiThread { result.success(mapOf("status" to code, "body" to text)) }
+                                val date = c.getHeaderField("Date") ?: ""
+                                runOnUiThread { result.success(mapOf("status" to code, "body" to text, "date" to date)) }
                             } catch (e: Exception) {
                                 runOnUiThread { result.error("NET", e.message ?: "réseau", null) }
                             }
