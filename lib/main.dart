@@ -101,6 +101,7 @@ class _RootScreenState extends State<_RootScreen> with WidgetsBindingObserver {
       _supabase.restoreSavedSession(),
       Future<void>.delayed(const Duration(milliseconds: 1500)),
       _center.init(),
+      _engine.loadFreeMeter(), // horloge fiable + compteur gratuit du jour
     ]);
     final saved = results[0] as ClientSession?;
     if (!mounted) return;
