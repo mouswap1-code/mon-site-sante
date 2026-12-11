@@ -343,6 +343,49 @@ class SupabaseService {
     return session;
   }
 
+  /// Offre gratuite affichée sur l'écran d'activation (null = pas d'offre).
+  Future<FreeOffer?> freeOffer() async {
+    try {
+      final m = await _rpc('app_free_info', const {});
+      if (m['enabled'] != true) return null;
+      final names = <String>[];
+      final raw = m['servers'];
+      if (raw is List) {
+        for (final e in raw) {
+          if (e is Map && e['nom'] != null) names.add(e['nom'].toString());
+        }
+      }
+      return FreeOffer(
+        dailyMb: double.tryParse((m['daily_mb'] ?? '0').toString()) ?? 0,
+        serverNames: names,
+        message: (m['message'] == null || m['message'].toString().trim().isEmpty) ? null : m['message'].toString(),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Démarre le forfait gratuit quotidien (sans code).
+  Future<ClientSession> activateFree() async {
+    final deviceId = await getOrCreateDeviceId();
+    final result = _parseResult(await _rpc('app_free', {
+      'p_device_id': deviceId,
+      'p_hw_id': await _hardwareId(),
+      'p_device_name': await _deviceDisplayName(),
+      'p_delta_mb': 0,
+    }));
+    final session = result.session;
+    // « quota » est accepté : l'appli affiche alors l'heure du renouvellement.
+    if (session == null || (result.status != SyncStatus.ok && result.status != SyncStatus.quota)) {
+      throw SupabaseException(result.message);
+    }
+    if (session.servers.isEmpty) {
+      throw const SupabaseException('Aucun serveur gratuit pour le moment.');
+    }
+    await saveSession(session);
+    return session;
+  }
+
   Future<ClientSession> activateCode(String rawCode) async {
     if (isOfflineKey(rawCode)) return importOfflineKey(rawCode);
     final normalized = rawCode.trim().toUpperCase();
@@ -398,6 +441,18 @@ class SupabaseService {
   }) async {
     if (current.isDemo) {
       return SyncResult(SyncStatus.ok, current);
+    }
+
+    // Forfait gratuit quotidien : compteur du jour côté panel.
+    if (current.code.isFree) {
+      final r = _parseResult(await _rpc('app_free', {
+        'p_device_id': current.device.deviceId,
+        'p_hw_id': await _hardwareId(),
+        'p_device_name': await _deviceDisplayName(),
+        'p_delta_mb': double.parse((deltaGb * 1024).toStringAsFixed(4)),
+      }));
+      if (r.session != null) await saveSession(r.session!);
+      return r;
     }
 
     final result = _parseResult(
@@ -537,4 +592,18 @@ class _HttpReply {
   final int statusCode;
   final String body;
   const _HttpReply(this.statusCode, this.body);
+}
+
+/// Offre du forfait gratuit quotidien.
+class FreeOffer {
+  final double dailyMb;
+  final List<String> serverNames;
+  final String? message;
+
+  const FreeOffer({required this.dailyMb, required this.serverNames, this.message});
+
+  String get label {
+    final mb = dailyMb % 1 == 0 ? dailyMb.toStringAsFixed(0) : dailyMb.toStringAsFixed(1);
+    return '$mb Mo / jour';
+  }
 }
