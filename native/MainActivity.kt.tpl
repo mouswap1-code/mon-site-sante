@@ -47,7 +47,11 @@ class MainActivity : FlutterActivity() {
                         TchiromaVpnService.requestStop(this)
                         result.success(true)
                     }
-                    "getStats" -> result.success(VpnState.snapshot())
+                    "getStats" -> {
+                        val m = HashMap<String, Any?>(VpnState.snapshot())
+                        m["vpnUp"] = vpnInterfaceUp()   // Android a-t-il vraiment un VPN actif ?
+                        result.success(m)
+                    }
                     "lastCrash" -> result.success(CrashReporter.takeReport())
                     "clock" -> {
                         // Chronomètre interne (non modifiable dans les réglages) + nombre de démarrages
@@ -234,5 +238,18 @@ class MainActivity : FlutterActivity() {
         }
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    /** true si Android a un VPN actif, false sinon, null si on ne peut pas savoir. */
+    private fun vpnInterfaceUp(): Boolean? {
+        return try {
+            val cm = getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            @Suppress("DEPRECATION")
+            cm.allNetworks.any { n ->
+                cm.getNetworkCapabilities(n)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) == true
+            }
+        } catch (e: Throwable) {
+            null
+        }
     }
 }
