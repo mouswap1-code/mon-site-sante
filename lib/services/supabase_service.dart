@@ -464,7 +464,8 @@ class SupabaseService {
     // Conso sur un serveur GRATUIT offert en plus de l'abonnement :
     // elle va au compteur gratuit du jour, pas sur l'abonnement.
     var subDelta = deltaGb;
-    if (serverId != null && deltaGb > 0 && current.isFreeExtra(serverId)) {
+    final onFreeExtra = serverId != null && current.isFreeExtra(serverId);
+    if (onFreeExtra && deltaGb > 0) {
       await _rpc('app_free', {
         'p_device_id': current.device.deviceId,
         'p_hw_id': await _hardwareId(),
@@ -478,7 +479,7 @@ class SupabaseService {
       'p_code': current.code.code,
       'p_device_id': current.device.deviceId,
       'p_delta_gb': double.parse(subDelta.toStringAsFixed(6)),
-      'p_server_id': serverId,
+      'p_server_id': onFreeExtra ? null : serverId,
     };
     Map<String, dynamic> reply;
     if (_freeExtrasUnsupported) {
