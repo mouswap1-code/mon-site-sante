@@ -220,9 +220,11 @@ jobs:
           PY
       - name: Build APK (un APK par type de processeur, plus leger)
         run: |
+          # Numero de version = numero du build GitHub (#57...) : sert a la mise a jour obligatoire
+          echo "Numero de version de cet APK : ${{ github.run_number }}"
           # Si Maven/Gradle refuse temporairement (erreur 429), on attend et on reessaie (3 essais)
           for i in 1 2 3; do
-            if flutter build apk --${{ inputs.build_mode || 'release' }} --split-per-abi --target-platform android-arm,android-arm64; then break; fi
+            if flutter build apk --${{ inputs.build_mode || 'release' }} --split-per-abi --target-platform android-arm,android-arm64 --build-number=${{ github.run_number }}; then break; fi
             if [ "$i" = 3 ]; then exit 1; fi
             echo "Echec du build (essai $i) : nouvel essai dans $((i*90)) s"; sleep $((i*90))
           done
@@ -230,10 +232,10 @@ jobs:
       - name: Envoyer l'APK 64 bits (la plupart des telephones)
         uses: actions/upload-artifact@v4
         with:
-          name: KAMER-VPN-arm64-${{ inputs.build_mode || 'release' }}
+          name: KAMER-VPN-v${{ github.run_number }}-arm64-${{ inputs.build_mode || 'release' }}
           path: build/app/outputs/flutter-apk/app-arm64-v8a-${{ inputs.build_mode || 'release' }}.apk
       - name: Envoyer l'APK 32 bits (anciens telephones)
         uses: actions/upload-artifact@v4
         with:
-          name: KAMER-VPN-arm32-${{ inputs.build_mode || 'release' }}
+          name: KAMER-VPN-v${{ github.run_number }}-arm32-${{ inputs.build_mode || 'release' }}
           path: build/app/outputs/flutter-apk/app-armeabi-v7a-${{ inputs.build_mode || 'release' }}.apk
