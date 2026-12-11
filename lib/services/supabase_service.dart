@@ -183,6 +183,18 @@ class SupabaseService {
     String fn,
     Map<String, dynamic> body,
   ) async {
+    final decoded = await _rpcRaw(fn, body);
+    if (decoded is Map) {
+      return Map<String, dynamic>.from(decoded);
+    }
+    throw const SupabaseException('Réponse Supabase invalide.');
+  }
+
+  /// Appel RPC dont la réponse peut être une liste, un objet ou vide.
+  Future<dynamic> _rpcRaw(
+    String fn,
+    Map<String, dynamic> body,
+  ) async {
     final uri = Uri.parse('$supabaseUrl/rest/v1/rpc/$fn');
     final _HttpReply resp;
     try {
@@ -216,11 +228,40 @@ class SupabaseService {
       );
     }
 
-    final decoded = jsonDecode(resp.body);
-    if (decoded is Map) {
-      return Map<String, dynamic>.from(decoded);
-    }
-    throw const SupabaseException('Réponse Supabase invalide.');
+    if (resp.body.trim().isEmpty) return null;
+    return jsonDecode(resp.body);
+  }
+
+  // ---------------------------------------------------------------------
+  // Mise à jour obligatoire et notifications (partie 11)
+  // ---------------------------------------------------------------------
+
+  /// Réglages de mise à jour ; enregistre aussi la version de ce téléphone.
+  Future<Map<String, dynamic>> appConfig({
+    required int versionCode,
+    required String versionName,
+    String? kind,
+  }) async {
+    return _rpc('app_config', {
+      'p_device_id': await getOrCreateDeviceId(),
+      'p_version_code': versionCode,
+      'p_version_name': versionName,
+      'p_kind': kind,
+    });
+  }
+
+  /// Notifications envoyées depuis le panel.
+  Future<List<Map<String, dynamic>>> appMessages({String? kind}) async {
+    final r = await _rpcRaw('app_messages_list', {'p_kind': kind});
+    if (r is! List) return const [];
+    return r.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+  }
+
+  Future<void> markMessagesSeen(List<int> ids) async {
+    if (ids.isEmpty) return;
+    try {
+      await _rpcRaw('app_messages_seen', {'p_ids': ids});
+    } catch (_) {}
   }
 
   SyncResult _parseResult(Map<String, dynamic> m) {
