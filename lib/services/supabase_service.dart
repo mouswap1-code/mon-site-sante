@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
-import 'package:crypto/crypto.dart';
+import 'package:cryptography/cryptography.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -31,15 +31,20 @@ class SupabaseService {
   static const String _prefIsDemo = 'tchiroma_is_demo';
   static const String _prefPendingActivation = 'kamer_pending_activation';
 
-  /// Même secret que dans supabase_5_cle_hors_ligne.sql (signature des clés).
-  static const String _offlineKeySecret = 'fb8965298b49fb83b9df5d5e9e2a12369c2ad2296bf2d59dd2ec1a7c8d74c29d';
+  /// Clé PUBLIQUE Ed25519 (32 octets) de vérification des clés hors ligne.
+  /// Elle ne sert qu'à vérifier : impossible de forger une clé avec. La clé
+  /// privée correspondante vit uniquement dans Supabase (partie 14).
+  static const List<int> _offlineKeyPublic = [
+    181, 196, 58, 189, 156, 164, 23, 150, 186, 49, 24, 39, 109, 94, 156, 157,
+    40, 37, 171, 193, 62, 83, 18, 113, 126, 1, 128, 43, 147, 87, 54, 168,
+  ];
 
   /// Validité d'une clé hors ligne après sa création dans le panel.
   static const Duration offlineKeyLifetime = Duration(days: 7);
 
   static bool isOfflineKey(String s) {
     final t = s.trim();
-    return t.startsWith('KMR1.') || t.startsWith('KMR2.');
+    return t.startsWith('KMR1.') || t.startsWith('KMR2.') || t.startsWith('KMR3.');
   }
 
   /// Le texte saisi/collé : la clé hors ligne garde sa casse, un code normal
@@ -327,31 +332,11 @@ class SupabaseService {
     return SyncResult(status, session);
   }
 
-  /// Activation SANS internet avec la clé signée fournie par le panel.
-  /// Le panel confirmera ensuite l'activation (première connexion VPN).
-  /// Clé longue (KMR1) : base64 du contenu + signature hexadécimale.
-  Map<String, dynamic> _readKeyV1(String key) {
-    final parts = key.split('.');
-    if (parts.length != 3 || parts[0] != 'KMR1') {
-      throw const SupabaseException('Clé hors ligne invalide.');
-    }
-    final b64 = parts[1];
-    final expected = Hmac(sha256, utf8.encode(_offlineKeySecret)).convert(utf8.encode(b64)).toString();
-    if (expected != parts[2].toLowerCase()) {
-      throw const SupabaseException('Clé hors ligne invalide ou modifiée.');
-    }
-    try {
-      final data = Map<String, dynamic>.from(
-        jsonDecode(utf8.decode(base64.decode(base64.normalize(b64)))) as Map,
-      );
-      return {'iat': data['iat'], 'code': data['code'], 'servers': data['servers']};
-    } catch (_) {
-      throw const SupabaseException('Clé hors ligne illisible.');
-    }
-  }
-
-  /// Clé courte (KMR2) : base64url( deflate( signature 16 octets + contenu ) ).
-  Map<String, dynamic> _readKeyV2(String key) {
+  /// Clé hors ligne signée Ed25519 (KMR3) :
+  ///   base64url( deflate( signature 64 octets + contenu JSON ) ).
+  /// La vérification utilise UNIQUEMENT la clé publique : il est impossible de
+  /// fabriquer une fausse clé en lisant l'application.
+  Future<Map<String, dynamic>> _readKeyV3(String key) async {
     final List<int> raw;
     try {
       final b64 = key.substring(5);
@@ -360,17 +345,21 @@ class SupabaseService {
     } catch (_) {
       throw const SupabaseException('Clé hors ligne illisible ou incomplète.');
     }
-    if (raw.length < 17) {
+    if (raw.length < 66) {
       throw const SupabaseException('Clé hors ligne invalide.');
     }
-    final sig = raw.sublist(0, 16);
-    final body = raw.sublist(16);
-    final expected = Hmac(sha256, utf8.encode(_offlineKeySecret)).convert(body).bytes.sublist(0, 16);
-    var same = true;
-    for (var i = 0; i < 16; i++) {
-      if (sig[i] != expected[i]) same = false;
-    }
-    if (!same) {
+    final sig = raw.sublist(0, 64);
+    final body = raw.sublist(64);
+
+    final algo = Ed25519();
+    final ok = await algo.verify(
+      body,
+      signature: Signature(
+        sig,
+        publicKey: SimplePublicKey(_offlineKeyPublic, type: KeyPairType.ed25519),
+      ),
+    );
+    if (!ok) {
       throw const SupabaseException('Clé hors ligne invalide ou modifiée.');
     }
     try {
@@ -381,9 +370,19 @@ class SupabaseService {
     }
   }
 
+  /// Activation SANS internet avec la clé signée fournie par le panel.
+  /// Le panel confirmera ensuite l'activation (première connexion VPN).
   Future<ClientSession> importOfflineKey(String rawKey) async {
     final key = rawKey.trim().replaceAll(RegExp(r'\s'), '');
-    final data = key.startsWith('KMR2.') ? _readKeyV2(key) : _readKeyV1(key);
+    if (key.startsWith('KMR1.') || key.startsWith('KMR2.')) {
+      throw const SupabaseException(
+        'Cette clé est d\'un ancien format. Demandez une nouvelle clé à votre revendeur.',
+      );
+    }
+    if (!key.startsWith('KMR3.')) {
+      throw const SupabaseException('Clé hors ligne invalide.');
+    }
+    final data = await _readKeyV3(key);
 
     final iat = DateTime.fromMillisecondsSinceEpoch(((data['iat'] as num?) ?? 0).toInt() * 1000);
     if (DateTime.now().difference(iat) > offlineKeyLifetime) {
@@ -560,4 +559,257 @@ class SupabaseService {
     }
   }
 
- 
+  Future<ClientSession> activateCode(String rawCode) async {
+    if (isOfflineKey(rawCode)) return importOfflineKey(rawCode);
+    final normalized = rawCode.trim().toUpperCase();
+    if (normalized.isEmpty) {
+      throw const SupabaseException('Veuillez saisir un code d\'activation.');
+    }
+
+    final deviceId = await getOrCreateDeviceId();
+
+    if (normalized == demoCode) {
+      final demoSession = _buildDemoSession(deviceId);
+      await saveSession(demoSession);
+      return demoSession;
+    }
+
+    final body = <String, dynamic>{
+      'p_code': normalized,
+      'p_device_id': deviceId,
+      'p_device_name': await _deviceDisplayName(),
+    };
+    final hw = await _hardwareId();
+    Map<String, dynamic> reply;
+    try {
+      reply = await _rpc('app_activate', hw == null ? body : {...body, 'p_hw_id': hw});
+    } on SupabaseException catch (e) {
+      // Panel pas encore mis à jour (partie 7 non exécutée) : ancien format.
+      if (hw == null || !e.message.startsWith('Fonction Supabase introuvable')) rethrow;
+      reply = await _rpc('app_activate', body);
+    }
+    final result = _parseResult(reply);
+
+    final session = result.session;
+    if (!result.isOk || session == null) {
+      throw SupabaseException(result.message);
+    }
+    if (session.servers.isEmpty) {
+      throw const SupabaseException(
+        'Aucun serveur VPN n\'est associé à ce code.',
+      );
+    }
+
+    await saveSession(session);
+    // Récupère aussi les serveurs gratuits offerts en plus (si activés).
+    try {
+      final r = await syncSession(session);
+      if (r.isOk && r.session != null && r.session!.servers.isNotEmpty) return r.session!;
+    } catch (_) {}
+    return session;
+  }
+
+  /// Synchronise l'état avec le panel : blocage, désactivation, expiration,
+  /// quota, suppression, serveurs. `deltaGb` = consommation depuis la
+  /// dernière synchro (ajoutée côté serveur, sans écraser le panel).
+  Future<SyncResult> syncSession(
+    ClientSession current, {
+    double deltaGb = 0,
+    String? serverId,
+  }) async {
+    if (current.isDemo) {
+      return SyncResult(SyncStatus.ok, current);
+    }
+
+    // Forfait gratuit quotidien : compteur du jour côté panel.
+    if (current.code.isFree) {
+      final r = _parseResult(await _rpc('app_free', {
+        'p_device_id': current.device.deviceId,
+        'p_hw_id': await _hardwareId(),
+        'p_device_name': await _deviceDisplayName(),
+        'p_delta_mb': double.parse((deltaGb * 1024).toStringAsFixed(4)),
+      }));
+      if (r.session != null) await saveSession(r.session!);
+      return r;
+    }
+
+    // Conso sur un serveur GRATUIT offert en plus de l'abonnement :
+    // elle va au compteur gratuit du jour, pas sur l'abonnement.
+    var subDelta = deltaGb;
+    final onFreeExtra = serverId != null && current.isFreeExtra(serverId);
+    if (onFreeExtra && deltaGb > 0) {
+      await _rpc('app_free', {
+        'p_device_id': current.device.deviceId,
+        'p_hw_id': await _hardwareId(),
+        'p_device_name': await _deviceDisplayName(),
+        'p_delta_mb': double.parse((deltaGb * 1024).toStringAsFixed(4)),
+      });
+      subDelta = 0;
+    }
+
+    final body = <String, dynamic>{
+      'p_code': current.code.code,
+      'p_device_id': current.device.deviceId,
+      'p_delta_gb': double.parse(subDelta.toStringAsFixed(6)),
+      'p_server_id': onFreeExtra ? null : serverId,
+    };
+    Map<String, dynamic> reply;
+    if (_freeExtrasUnsupported) {
+      reply = await _rpc('app_sync', body);
+    } else {
+      try {
+        reply = await _rpc('app_sync', {...body, 'p_free': true});
+      } on SupabaseException catch (e) {
+        // Partie 9 pas encore exécutée dans Supabase : ancien format.
+        if (!e.message.startsWith('Fonction Supabase introuvable')) rethrow;
+        _freeExtrasUnsupported = true;
+        reply = await _rpc('app_sync', body);
+      }
+    }
+    final result = _parseResult(reply);
+
+    final session = result.session;
+    if (session != null) {
+      await saveSession(session);
+    }
+    return result;
+  }
+
+  ClientSession _buildDemoSession(String deviceId) {
+    final expiry = DateTime.now().add(const Duration(days: 30));
+    final code = ActivationCode(
+      id: 'demo-code-01',
+      code: demoCode,
+      nom: 'Pass VIP Multi-Protocoles',
+      actif: true,
+      isUsed: true,
+      deviceActivatedId: deviceId,
+      expiresAt: expiry,
+      configs: [
+        ServerConfigQuota(
+          serverId: 'srv-fr-v2ray',
+          jours: 30,
+          quotaGo: 50,
+          expiresAt: expiry,
+        ),
+        ServerConfigQuota(
+          serverId: 'srv-de-ssh',
+          jours: 30,
+          quotaGo: 50,
+          expiresAt: expiry,
+        ),
+        ServerConfigQuota(
+          serverId: 'srv-us-slowdns',
+          jours: 30,
+          quotaGo: 25,
+          expiresAt: expiry,
+        ),
+        ServerConfigQuota(
+          serverId: 'srv-sg-hysteria',
+          jours: 30,
+          quotaGo: 50,
+          expiresAt: expiry,
+        ),
+      ],
+    );
+
+    final device = DeviceRecord(
+      id: 'demo-device-01',
+      deviceId: deviceId,
+      nom: _deviceModel ?? 'Téléphone Android',
+      codesId: code.id,
+      lastSeen: DateTime.now().toUtc(),
+      dataUsedGb: 1.42,
+      bloque: false,
+    );
+
+    const servers = [
+      VpnServer(
+        id: 'srv-fr-v2ray',
+        nom: 'Paris Premium WS',
+        type: 'V2Ray',
+        data: {
+          'Flag': '🇫🇷',
+          'ServerIP': 'fr1.tchiroma.net',
+          'ServerPort': '443',
+          'wsHost': 'cdn-fr.tchiroma.net',
+          'wsPort': '443',
+          'wsPath': '/tchiroma-ws',
+          'SNI': 'cdn-fr.tchiroma.net',
+          'ServerUser': 'b8f4e2a1-9c12-4d34-9b10-tchiroma0001',
+        },
+      ),
+      VpnServer(
+        id: 'srv-de-ssh',
+        nom: 'Francfort SSH + SSL',
+        type: 'SSH',
+        data: {
+          'Flag': '🇩🇪',
+          'ServerIP': 'de1.tchiroma.net',
+          'ServerPort': '22',
+          'SSLPort': '443',
+          'SNI': 'm.google.com',
+          'ServerUser': 'tch_vip01',
+          'ServerPass': '••••••••',
+          'Payload':
+              'GET wss://[host]/ HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]',
+        },
+      ),
+      VpnServer(
+        id: 'srv-us-slowdns',
+        nom: 'New York SlowDNS',
+        type: 'SlowDNS',
+        data: {
+          'Flag': '🇺🇸',
+          'ServerIP': 'us1.tchiroma.net',
+          'ServerPort': '5300',
+          'SlowDns': 'ns1.tchiroma.net',
+          'ServerUser': 'tch_dns01',
+          'ServerPass': '••••••••',
+        },
+      ),
+      VpnServer(
+        id: 'srv-sg-hysteria',
+        nom: 'Singapour Hysteria UDP',
+        type: 'Hysteria',
+        data: {
+          'Flag': '🇸🇬',
+          'ServerIP': 'sg1.tchiroma.net',
+          'ServerPort': '36712',
+          'SNI': 'bing.com',
+          'ServerUser': 'tch_hy_auth_9981',
+        },
+      ),
+    ];
+
+    return ClientSession(
+      code: code,
+      device: device,
+      servers: servers,
+      isDemo: true,
+    );
+  }
+}
+
+
+class _HttpReply {
+  final int statusCode;
+  final String body;
+  final String? date; // heure du serveur (en-tête HTTP « Date »)
+  const _HttpReply(this.statusCode, this.body, [this.date]);
+}
+
+/// Offre du forfait gratuit quotidien.
+class FreeOffer {
+  final double dailyMb;
+  final List<String> serverNames;
+  final String? message;
+  final bool fromCache; // offre gardée sur le téléphone (pas d'internet)
+
+  const FreeOffer({required this.dailyMb, required this.serverNames, this.message, this.fromCache = false});
+
+  String get label {
+    final mb = dailyMb % 1 == 0 ? dailyMb.toStringAsFixed(0) : dailyMb.toStringAsFixed(1);
+    return '$mb Mo / jour';
+  }
+}
