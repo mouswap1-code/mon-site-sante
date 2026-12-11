@@ -40,9 +40,18 @@ class _ActivationScreenState extends State<ActivationScreen> {
     _loadFreeOffer();
   }
 
+  /// Charge l'offre gratuite ; réessaie si internet n'était pas encore prêt.
   Future<void> _loadFreeOffer() async {
-    final offer = await widget.supabaseService.freeOffer();
-    if (mounted) setState(() => _freeOffer = offer);
+    for (final wait in const [0, 4, 12, 30, 60]) {
+      if (wait > 0) await Future<void>.delayed(Duration(seconds: wait));
+      if (!mounted) return;
+      final offer = await widget.supabaseService.freeOffer();
+      if (!mounted) return;
+      if (offer != null) {
+        setState(() => _freeOffer = offer);
+        return;
+      }
+    }
   }
 
   /// Forfait gratuit quotidien : connexion sans code.
