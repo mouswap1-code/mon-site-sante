@@ -60,13 +60,23 @@ jobs:
           m = "android/app/src/main/AndroidManifest.xml"
           s = open(m).read()
           perms = '<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\n    '
-          for perm in ("FOREGROUND_SERVICE", "FOREGROUND_SERVICE_SYSTEM_EXEMPTED", "FOREGROUND_SERVICE_SPECIAL_USE", "POST_NOTIFICATIONS", "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"):
+          for perm in ("FOREGROUND_SERVICE", "FOREGROUND_SERVICE_SYSTEM_EXEMPTED", "FOREGROUND_SERVICE_SPECIAL_USE", "POST_NOTIFICATIONS", "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", "QUERY_ALL_PACKAGES"):
               if "android.permission." + perm + '"' not in s:
                   s = s.replace("<application", '<uses-permission android:name="android.permission.' + perm + '"/>\n    <application', 1)
           if "android.permission.INTERNET" not in s:
               s = s.replace("<application", perms + "<application", 1)
           elif "ACCESS_NETWORK_STATE" not in s:
               s = s.replace("<application", '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\n    <application', 1)
+          os.makedirs("android/app/src/main/res/xml", exist_ok=True)
+          open("android/app/src/main/res/xml/kamer_net_sec.xml", "w").write(
+              '<?xml version="1.0" encoding="utf-8"?>\n'
+              '<network-security-config>\n'
+              '  <base-config cleartextTrafficPermitted="false">\n'
+              '    <trust-anchors><certificates src="system"/></trust-anchors>\n'
+              '  </base-config>\n'
+              '</network-security-config>\n')
+          if "networkSecurityConfig" not in s:
+              s = re.sub(r"<application ", '<application android:networkSecurityConfig="@xml/kamer_net_sec" android:usesCleartextTraffic="false" ', s, count=1)
           svc = '<service android:name="com.tchiroma.vpn.TchiromaVpnService" android:permission="android.permission.BIND_VPN_SERVICE" android:process=":vpn" android:stopWithTask="false" android:foregroundServiceType="systemExempted|specialUse" android:exported="false">\n            <intent-filter><action android:name="android.net.VpnService"/></intent-filter>\n            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="vpn"/>\n        </service>\n        '
           if "TchiromaVpnService" not in s:
               s = s.replace("</application>", svc + "</application>", 1)
@@ -224,7 +234,7 @@ jobs:
           echo "Numero de version de cet APK : ${{ github.run_number }}"
           # Si Maven/Gradle refuse temporairement (erreur 429), on attend et on reessaie (3 essais)
           for i in 1 2 3; do
-            if flutter build apk --${{ inputs.build_mode || 'release' }} --split-per-abi --target-platform android-arm,android-arm64 --build-number=${{ github.run_number }}; then break; fi
+            if flutter build apk --${{ inputs.build_mode || 'release' }} --obfuscate --split-debug-info=build/symbols --split-per-abi --target-platform android-arm,android-arm64 --build-number=${{ github.run_number }}; then break; fi
             if [ "$i" = 3 ]; then exit 1; fi
             echo "Echec du build (essai $i) : nouvel essai dans $((i*90)) s"; sleep $((i*90))
           done
@@ -239,3 +249,4 @@ jobs:
         with:
           name: KAMER-VPN-v${{ github.run_number }}-arm32-${{ inputs.build_mode || 'release' }}
           path: build/app/outputs/flutter-apk/app-armeabi-v7a-${{ inputs.build_mode || 'release' }}.apk
+          
