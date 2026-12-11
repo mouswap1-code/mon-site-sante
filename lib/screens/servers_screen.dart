@@ -281,6 +281,36 @@ class _ServersScreenState extends State<ServersScreen> {
   }
 
   // ---------- Carte d'un serveur ----------
+  /// Titre de la partie « Forfait gratuit » (clients avec code).
+  Widget _freeHeader(ClientSession session, {required bool hasPaid}) {
+    final mb = session.code.freeDailyMb;
+    final mbText = mb % 1 == 0 ? mb.toStringAsFixed(0) : mb.toStringAsFixed(1);
+    return Padding(
+      padding: EdgeInsets.only(top: hasPaid ? 14 : 0, bottom: 10),
+      child: Row(
+        children: [
+          Container(
+            width: 34,
+            height: 34,
+            decoration: const BoxDecoration(shape: BoxShape.circle, color: Color(0x243DDC97)),
+            child: const Icon(Icons.card_giftcard_rounded, color: Kv.green, size: 19),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Forfait gratuit · $mbText Mo / jour', style: Kv.g(16, FontWeight.w600, color: Kv.text)),
+                const SizedBox(height: 2),
+                Text('Offert en plus de votre abonnement', style: Kv.t(12, color: Kv.green)),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _serverCard(ClientSession session, VpnServer server) {
     final q = session.quotaState(server.id);
     final selected = widget.vpnEngine.selectedServer?.id == server.id;
@@ -354,29 +384,40 @@ class _ServersScreenState extends State<ServersScreen> {
       );
     }
 
+    final freeCard = server.isFreeServer;
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: Container(
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(20),
-          boxShadow: selected ? const [BoxShadow(color: Color(0x2ED9A441), blurRadius: 30, offset: Offset(0, 10))] : null,
+          boxShadow: selected
+              ? [BoxShadow(color: freeCard ? const Color(0x2E3DDC97) : const Color(0x2ED9A441), blurRadius: 30, offset: const Offset(0, 10))]
+              : null,
         ),
         child: Material(
           color: Colors.transparent,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(20),
-            side: BorderSide(color: selected ? Kv.goldDeep : Kv.border, width: 1.5),
+            side: BorderSide(
+              color: freeCard
+                  ? (selected ? Kv.green : const Color(0x663DDC97))
+                  : (selected ? Kv.goldDeep : Kv.border),
+              width: 1.5,
+            ),
           ),
           clipBehavior: Clip.antiAlias,
           child: Ink(
             decoration: BoxDecoration(
-              color: selected ? null : Kv.card,
-              gradient: selected
-                  ? const LinearGradient(
-                      begin: Alignment(-0.6, -1),
-                      end: Alignment(0.6, 1),
-                      colors: [Color(0x24E2B04F), Kv.cardStrong],
-                      stops: [0, 0.6],
+              color: (selected || freeCard) ? null : Kv.card,
+              gradient: (selected || freeCard)
+                  ? LinearGradient(
+                      begin: const Alignment(-0.6, -1),
+                      end: const Alignment(0.6, 1),
+                      colors: [
+                        freeCard ? Color(selected ? 0x2E3DDC97 : 0x143DDC97) : const Color(0x24E2B04F),
+                        Kv.cardStrong,
+                      ],
+                      stops: const [0, 0.6],
                     )
                   : null,
             ),
@@ -544,8 +585,13 @@ class _ServersScreenState extends State<ServersScreen> {
                           style: Kv.t(13, color: Kv.muted),
                         ),
                       )
-                    else
-                      for (final s in shown) _serverCard(session, s),
+                    else ...[
+                      for (final s in shown.where((x) => !x.isFreeServer)) _serverCard(session, s),
+                      if (shown.any((x) => x.isFreeServer)) ...[
+                        _freeHeader(session, hasPaid: shown.any((x) => !x.isFreeServer)),
+                        for (final s in shown.where((x) => x.isFreeServer)) _serverCard(session, s),
+                      ],
+                    ],
                   ],
                 ),
               ),
