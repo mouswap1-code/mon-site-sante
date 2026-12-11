@@ -520,7 +520,7 @@ class VpnEngineService extends ChangeNotifier {
         final q = _session!.quotaState(active);
         if (!q.available) {
           await _handleForcedTermination(
-            '${q.blockReason} Tunnel fermé. Choisissez un autre serveur.',
+            _quotaCutMessage(q),
           );
           return;
         }
@@ -566,8 +566,40 @@ class VpnEngineService extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Message quand le quota coupe le tunnel.
+  String _quotaCutMessage(ServerQuotaState q) => q.isFree
+      ? (q.blockReason ?? 'Forfait gratuit du jour épuisé.')
+      : '${q.blockReason} Tunnel fermé. Choisissez un autre serveur.';
+
+  /// Forfait gratuit : à l'heure du renouvellement, le compteur du jour repart
+  /// à zéro dans l'appli, même sans internet (le panel fait de même de son côté).
+  bool _rollFreeDay() {
+    final s = _session;
+    if (s == null || !s.code.isFree) return false;
+    final at = s.code.freeResetsAt;
+    final now = DateTime.now();
+    if (at == null || now.isBefore(at)) return false;
+    var next = at;
+    while (!now.isBefore(next)) {
+      next = next.add(const Duration(days: 1));
+    }
+    _pendingGb.clear(); // la conso d'hier ne compte pas pour aujourd'hui
+    _session = s.copyWith(
+      code: s.code.withFreeResetsAt(next),
+      device: s.device.copyWith(dataUsedGb: 0, serverUsage: const {}),
+    );
+    if (_syncStatus == SyncStatus.quota) {
+      _syncStatus = SyncStatus.ok;
+      _accessMessage = null;
+    }
+    _savePending();
+    _supabaseService.saveSession(_session!);
+    return true;
+  }
+
   Future<void> syncNow() async {
     if (_session == null || _isSyncing) return;
+    _rollFreeDay();
 
     _isSyncing = true;
     _syncError = null;
@@ -626,6 +658,7 @@ class VpnEngineService extends ChangeNotifier {
 
     _errorMessage = null;
     _crashReport = null;
+    _rollFreeDay();
     _status = VpnTunnelStatus.connecting;
     notifyListeners();
 
@@ -769,6 +802,7 @@ class VpnEngineService extends ChangeNotifier {
               : _stats.duration + const Duration(seconds: 1),
         );
 
+        _rollFreeDay();
         final currentSession = _session;
         final sid = _activeServerId;
         if (currentSession != null && sid != null) {
@@ -794,7 +828,7 @@ class VpnEngineService extends ChangeNotifier {
           final q = _session!.quotaState(sid);
           if (q.isExhausted) {
             await _handleForcedTermination(
-              '${q.blockReason} Tunnel fermé. Choisissez un autre serveur.',
+              _quotaCutMessage(q),
             );
             return;
           }
