@@ -44,6 +44,14 @@ class VpnEngineService extends ChangeNotifier {
   Timer? _statsTimer;
   Timer? _pollTimer;
 
+  // Coupure du réseau mobile : le moteur se reconnecte tout seul au serveur.
+  bool _reconnecting = false;
+  bool get isReconnecting => _reconnecting;
+  int _idleTicks = 0;
+  int _deadTicks = 0;
+  final List<int> _autoRetries = []; // reconnexions automatiques récentes (ms)
+  bool _userStopped = false;
+
   // ---- Forfait gratuit : compteur du jour qui ne peut JAMAIS baisser ----
   // (gardé sur le téléphone, indépendant de la session sauvegardée)
   static const String _prefMeter = 'kamer_free_meter';
@@ -799,6 +807,7 @@ class VpnEngineService extends ChangeNotifier {
 
     _errorMessage = null;
     _crashReport = null;
+    _userStopped = false;
     _rollFreeDay();
     _status = VpnTunnelStatus.connecting;
     notifyListeners();
@@ -943,10 +952,43 @@ class VpnEngineService extends ChangeNotifier {
             .invokeMapMethod<String, dynamic>('getStats');
         if (m == null || _status != VpnTunnelStatus.connected) return;
 
-        if (m['phase'] != 'running') {
-          await _handleForcedTermination(
-            (m['error'] as String?) ?? 'Tunnel VPN interrompu.',
-          );
+        final rec = m['reconnecting'] == true;
+        if (rec != _reconnecting) {
+          _reconnecting = rec;
+          notifyListeners();
+        }
+        final phase = m['phase'];
+        if (phase == 'running') {
+          _idleTicks = 0;
+          if (m['stale'] == true) {
+            // Téléphone en veille : le service VPN n'a pas encore redonné signe de vie.
+            // On NE coupe PAS. Seulement si Android confirme qu'aucun VPN n'est actif
+            // pendant 1 minute, on considère que le téléphone l'a arrêté.
+            if (m['vpnUp'] == false) {
+              if (++_deadTicks >= 60) {
+                _deadTicks = 0;
+                _markStopped('Le VPN a été arrêté par le téléphone (économie de batterie).');
+                _maybeAutoReconnect('s\'est arrêté');
+              }
+            } else {
+              _deadTicks = 0;
+            }
+            return;
+          }
+          _deadTicks = 0;
+        } else if (phase == 'error') {
+          final reason = (m['error'] as String?) ?? 'Le VPN s\'est arrêté.';
+          await _handleForcedTermination(reason);
+          _maybeAutoReconnect(reason);
+          return;
+        } else {
+          // « starting » : Android relance le service, on attend.
+          if (phase == 'starting') return;
+          // « idle » écrit par le service lui-même : arrêt réel (confirmé sur 3 s).
+          if (++_idleTicks < 3) return;
+          _idleTicks = 0;
+          _markStopped('Le VPN s\'est arrêté.');
+          _maybeAutoReconnect('s\'est arrêté');
           return;
         }
 
@@ -1096,6 +1138,7 @@ class VpnEngineService extends ChangeNotifier {
   }
 
   Future<void> disconnect() async {
+    _userStopped = true; // pas de reconnexion automatique après un arrêt voulu
     if (_status == VpnTunnelStatus.disconnected) return;
     _status = VpnTunnelStatus.disconnecting;
     notifyListeners();
@@ -1135,7 +1178,37 @@ class VpnEngineService extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Coupure due au réseau (pas au quota ni à l'expiration) : on relance la
+  /// connexion automatiquement, au plus 3 fois en 10 minutes.
+  void _maybeAutoReconnect(String reason) {
+    final r = reason.toLowerCase();
+    final network = r.contains('ssh perdue') || r.contains('délai') || r.contains('coupée') ||
+        r.contains('s\'est arrêté') || r.contains('xray') || r.contains('reset') || r.contains('timeout');
+    if (!network || _userStopped || _session == null || _selectedServer == null) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _autoRetries.removeWhere((t) => now - t > 10 * 60 * 1000);
+    if (_autoRetries.length >= 3) return;
+    _autoRetries.add(now);
+    Future<void>.delayed(const Duration(seconds: 4), () {
+      if (_userStopped || _status == VpnTunnelStatus.connected || _status == VpnTunnelStatus.connecting) return;
+      _errorMessage = null;
+      connect();
+    });
+  }
+
+  /// Le VPN est déjà arrêté (par le téléphone ou le service) : on met juste
+  /// l'écran à jour, sans rien envoyer au service.
+  void _markStopped(String reason) {
+    _statsTimer?.cancel();
+    _reconnecting = false;
+    _status = VpnTunnelStatus.disconnected;
+    _errorMessage = reason;
+    _stats = const VpnLiveStats();
+    notifyListeners();
+  }
+
   Future<void> _handleForcedTermination(String reason) async {
+    _reconnecting = false;
     _statsTimer?.cancel();
     try {
       await _nativeChannel.invokeMethod<void>('stopVpn');
