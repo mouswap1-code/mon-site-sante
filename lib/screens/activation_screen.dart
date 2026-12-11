@@ -40,17 +40,18 @@ class _ActivationScreenState extends State<ActivationScreen> {
     _loadFreeOffer();
   }
 
-  /// Charge l'offre gratuite ; réessaie si internet n'était pas encore prêt.
+  /// Charge l'offre gratuite. La dernière offre connue s'affiche tout de suite,
+  /// même sans internet ; elle est mise à jour dès que le panel répond.
   Future<void> _loadFreeOffer() async {
+    final cached = await widget.supabaseService.cachedFreeOffer();
+    if (mounted && cached != null) setState(() => _freeOffer = cached);
     for (final wait in const [0, 4, 12, 30, 60]) {
       if (wait > 0) await Future<void>.delayed(Duration(seconds: wait));
       if (!mounted) return;
       final offer = await widget.supabaseService.freeOffer();
       if (!mounted) return;
-      if (offer != null) {
-        setState(() => _freeOffer = offer);
-        return;
-      }
+      setState(() => _freeOffer = offer);
+      if (offer != null && !offer.fromCache) return; // réponse fraîche du panel
     }
   }
 
@@ -280,6 +281,172 @@ class _ActivationScreenState extends State<ActivationScreen> {
                             color: TchiromaColors.textPrimary,
                           ),
                           decoration: InputDecoration(
+                            hintText: 'TCH-XXXXXXXXXXXX',
+                            helperText: 'Sans internet ? Collez votre clé hors ligne (KMR…) ou scannez son QR code',
+                            helperMaxLines: 2,
+                            prefixIcon: const Icon(
+                              Icons.vpn_key_rounded,
+                              color: TchiromaColors.accentCyan,
+                            ),
+                            suffixIcon: IconButton(
+                              tooltip: 'Coller',
+                              icon: const Icon(
+                                Icons.content_paste_rounded,
+                                color: TchiromaColors.textSecondary,
+                                size: 20,
+                              ),
+                              onPressed: () async {
+                                final clip =
+                                    await Clipboard.getData('text/plain');
+                                if (clip?.text != null) {
+                                  final t = clip!.text!.trim();
+                                  // La clé hors ligne est sensible à la casse.
+                                  _codeController.text =
+                                      SupabaseService.normalizeInput(t);
+                                }
+                              },
+                            ),
+                          ),
+                          onSubmitted: (_) => _submitCode(),
+                        ),
+                        if (_errorText != null) ...[
+                          const SizedBox(height: 14),
+                          Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: const Color.fromRGBO(239, 68, 68, 0.12),
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(
+                                color: const Color.fromRGBO(239, 68, 68, 0.35),
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                const Icon(
+                                  Icons.error_outline_rounded,
+                                  color: TchiromaColors.danger,
+                                  size: 20,
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    _errorText!,
+                                    style: const TextStyle(
+                                      color: Color(0xFFFCA5A5),
+                                      fontSize: 13,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 20),
+                        GradientButton(
+                          label: 'Activer mon code',
+                          icon: Icons.shield_outlined,
+                          isLoading: _isLoading,
+                          onPressed: _submitCode,
+                        ),
+                        const SizedBox(height: 10),
+                        SizedBox(
+                          width: double.infinity,
+                          height: 48,
+                          child: OutlinedButton.icon(
+                            onPressed: _isLoading ? null : _scanQr,
+                            icon: const Icon(Icons.qr_code_scanner_rounded, color: Kv.goldText, size: 22),
+                            label: Text('Scanner un QR', style: Kv.g(15, FontWeight.w700, color: Kv.goldText)),
+                            style: OutlinedButton.styleFrom(
+                              backgroundColor: Kv.buttonFill,
+                              side: const BorderSide(color: Kv.buttonBorder),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                            ),
+                          ),
+                        ),
+                        if (_freeOffer != null) _freeCard(_freeOffer!),
+                        const SizedBox(height: 16),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          decoration: BoxDecoration(
+                            color: TchiromaColors.glassFillStrong,
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: TchiromaColors.glassBorder,
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(
+                                Icons.smartphone_rounded,
+                                size: 17,
+                                color: TchiromaColors.textSecondary,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  'ID Appareil : $_deviceId',
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    color: TchiromaColors.textSecondary,
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              InkWell(
+                                onTap: () {
+                                  Clipboard.setData(
+                                    ClipboardData(text: _deviceId),
+                                  );
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text('ID appareil copié.'),
+                                      duration: Duration(seconds: 2),
+                                    ),
+                                  );
+                                },
+                                child: const Icon(
+                                  Icons.copy_rounded,
+                                  size: 16,
+                                  color: TchiromaColors.accentCyan,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 22),
+                  const Text(
+                    'Besoin d\'un code ? Rejoignez notre groupe WhatsApp ou Telegram.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      color: TchiromaColors.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    '${AppInfo.name} · Développé par ${AppInfo.developer}',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: TchiromaColors.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+tDecoration(
                             hintText: 'TCH-XXXXXXXXXXXX',
                             helperText: 'Sans internet ? Collez votre clé hors ligne (KMR…) ou scannez son QR code',
                             helperMaxLines: 2,
