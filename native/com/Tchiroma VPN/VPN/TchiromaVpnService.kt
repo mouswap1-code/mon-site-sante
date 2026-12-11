@@ -198,6 +198,14 @@ class TchiromaVpnService : VpnService() {
     }
 
     private fun monitor(my: Int) {
+        // Battement de cœur indépendant : l'appli sait que le VPN tourne, même
+        // pendant une reconnexion qui bloque la boucle plusieurs secondes.
+        Thread {
+            while (alive(my)) {
+                VpnState.save()
+                try { Thread.sleep(2000) } catch (_: InterruptedException) { break }
+            }
+        }.apply { isDaemon = true; name = "kamer-heartbeat" }.start()
         var tick = 0
         while (alive(my)) {
             try { Thread.sleep(1000) } catch (_: InterruptedException) { return }
@@ -293,19 +301,27 @@ class TchiromaVpnService : VpnService() {
     }
 
     private fun reconnectSsh(t: SshTunnel, my: Int): Boolean {
+        // Coupure du réseau mobile (changement d'antenne, signal faible...) :
+        // on réessaie pendant environ 2 minutes sans couper le VPN.
         goForeground("Reconnexion…")
-        for (i in 1..4) {
-            if (!alive(my)) return false
-            try {
-                t.close()
-                t.connect()
-                goForeground("Connecté")
-                return true
-            } catch (_: Throwable) {
-                try { Thread.sleep(1500L * i) } catch (_: InterruptedException) { return false }
+        VpnState.reconnecting = true
+        try {
+            for (i in 1..12) {
+                if (!alive(my)) return false
+                try {
+                    t.close()
+                    t.connect()
+                    goForeground("Connecté")
+                    return true
+                } catch (_: Throwable) {
+                    val wait = minOf(1500L * i, 8000L)
+                    try { Thread.sleep(wait) } catch (_: InterruptedException) { return false }
+                }
             }
+            return false
+        } finally {
+            VpnState.reconnecting = false
         }
-        return false
     }
 
     /** Service au premier plan : Android ne coupe plus le VPN quand on change d'appli. */
