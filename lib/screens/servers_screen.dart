@@ -4,8 +4,10 @@ import 'package:intl/intl.dart';
 import '../config/app_info.dart';
 import '../models/vpn_models.dart';
 import '../services/supabase_service.dart';
+import '../services/app_center.dart';
 import '../services/vpn_engine_service.dart';
 import '../theme/kamer_design.dart';
+import '../widgets/messages_ui.dart';
 import 'profile_screen.dart';
 
 /// Liste des serveurs (design doré KAMER VPN).
@@ -14,6 +16,7 @@ class ServersScreen extends StatefulWidget {
   final VpnEngineService vpnEngine;
   final VoidCallback onSelectServer;
   final VoidCallback onDeactivate;
+  final AppCenter? appCenter;
 
   const ServersScreen({
     super.key,
@@ -21,6 +24,7 @@ class ServersScreen extends StatefulWidget {
     required this.vpnEngine,
     required this.onSelectServer,
     required this.onDeactivate,
+    this.appCenter,
   });
 
   @override
@@ -69,6 +73,10 @@ class _ServersScreenState extends State<ServersScreen> {
         const SizedBox(width: 44, height: 44, child: Center(child: KvLogo(width: 42))),
         const SizedBox(width: 12),
         Expanded(child: KvGoldText(AppInfo.name, style: Kv.c(22, ls: 2))),
+        if (widget.appCenter != null) ...[
+          KvBellButton(center: widget.appCenter!),
+          const SizedBox(width: 10),
+        ],
         KvSquareButton(
           onTap: _isRefreshing ? null : _refresh,
           child: _isRefreshing
