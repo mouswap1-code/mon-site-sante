@@ -22,10 +22,25 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.tchiroma.vpn/engine")
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "securityCheck" -> {
+                        // Vérification de l'environnement (triche, injection, capture…)
+                        val level = (call.argument<Number>("level") ?: 1).toInt()
+                        val v = SecurityGuard.inspect(this, level)
+                        result.success(mapOf("block" to v.block, "rooted" to v.rooted, "tag" to v.tag))
+                    }
+                    "appSignature" -> result.success(SecurityGuard.signature(this))
+                    "secEncrypt" -> result.success(SecureStore.encrypt(call.argument<String>("data") ?: ""))
+                    "secDecrypt" -> result.success(SecureStore.decrypt(call.argument<String>("data") ?: ""))
                     "startVpn" -> {
                         val cfg = call.argument<String>("cfg")
                         if (cfg == null) {
                             result.error("CONFIG", "Configuration manquante.", null)
+                            return@setMethodCallHandler
+                        }
+                        // Garde-fou natif (même si le code Dart a été modifié) : on refuse
+                        // de démarrer le tunnel tant qu'un outil d'attaque actif est présent.
+                        SecurityGuard.inspect(this, 1).block?.let {
+                            result.error("SECURITY", it, null)
                             return@setMethodCallHandler
                         }
                         if (android.os.Build.VERSION.SDK_INT >= 33 &&
