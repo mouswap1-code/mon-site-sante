@@ -17,6 +17,7 @@ class TchiromaVpnService : VpnService() {
         @Volatile var instance: TchiromaVpnService? = null
         const val SOCKS_PORT = 10808
         const val ACTION_STOP = "com.tchiroma.vpn.STOP"
+        const val ACTION_LIMIT = "com.tchiroma.vpn.LIMIT"
         private const val CFG_FILE = "vpn_cfg.json"
         private const val STOP_FILE = "vpn_stop"
 
@@ -53,6 +54,21 @@ class TchiromaVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         VpnState.init(this)
+        if (intent?.action == ACTION_LIMIT) {
+            // Nouvelle limite envoyée par l'appli (forfait gratuit vérifié par le panel)
+            if (tun == null) { stopSelf(); return START_NOT_STICKY } // pas de tunnel : rien à faire
+            val rem = intent.getLongExtra("remaining", -1L)
+            bytesLimit = if (rem < 0) 0L else VpnState.tx + VpnState.rx + maxOf(rem, 1L)
+            try {
+                val f = File(filesDir, CFG_FILE)
+                if (f.exists()) {
+                    val j = org.json.JSONObject(f.readText())
+                    j.put("bytesLimit", if (rem < 0) 0L else maxOf(rem, 1L))
+                    f.writeText(j.toString())
+                }
+            } catch (_: Throwable) {}
+            return START_STICKY
+        }
         if (intent?.action == ACTION_STOP) {
             try { File(filesDir, CFG_FILE).delete() } catch (_: Throwable) {}
             try { File(filesDir, STOP_FILE).delete() } catch (_: Throwable) {}
