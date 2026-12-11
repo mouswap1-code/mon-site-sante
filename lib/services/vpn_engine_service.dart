@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/vpn_models.dart';
+import 'security_service.dart';
 import 'supabase_service.dart';
 import 'trusted_clock.dart';
 
@@ -15,6 +16,10 @@ class VpnEngineService extends ChangeNotifier {
   );
 
   final SupabaseService _supabaseService;
+
+  /// Protections anti-triche / anti-extraction (niveau réglé depuis le panel).
+  final SecurityService security = SecurityService();
+
   int _lastTx = 0;
   int _lastRx = 0;
   bool _polling = false;
@@ -811,6 +816,16 @@ class VpnEngineService extends ChangeNotifier {
     _rollFreeDay();
     _status = VpnTunnelStatus.connecting;
     notifyListeners();
+
+    // Sécurité : on refuse de monter le tunnel (donc d'exposer la config des
+    // serveurs) si un outil d'attaque est détecté.
+    final verdict = await security.check();
+    if (!verdict.safe) {
+      _status = VpnTunnelStatus.error;
+      _errorMessage = '${verdict.block} Fermez cet outil puis réessayez.';
+      notifyListeners();
+      return;
+    }
 
     try {
       // Connexion immédiate avec la dernière situation connue du panel.
