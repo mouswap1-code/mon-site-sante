@@ -309,7 +309,7 @@ class _ServersScreenState extends State<ServersScreen> {
                 )),
               ),
               Text(
-                q.isExhausted ? 'Quota épuisé' : '${Kv.go(q.remainingGo)} restants',
+                q.isExhausted ? (q.isFree ? 'Épuisé aujourd\'hui' : 'Quota épuisé') : '${Kv.go(q.remainingGo)} restants',
                 style: Kv.t(12, w: FontWeight.w600, color: q.isExhausted ? Kv.red : Kv.goldText),
               ),
             ],
@@ -337,8 +337,10 @@ class _ServersScreenState extends State<ServersScreen> {
           ),
           const SizedBox(height: 8),
           Text(
-            exp == null ? 'Sans date limite' : '${q.isExpired ? 'Expiré le' : 'Expire le'} ${fmt.format(exp.toLocal())}',
-            style: Kv.t(11, color: q.isExpired ? Kv.red : Kv.muted),
+            q.isFree
+                ? 'Gratuit chaque jour · ${freeRenewText(q.freeResetsAt)}'
+                : (exp == null ? 'Sans date limite' : '${q.isExpired ? 'Expiré le' : 'Expire le'} ${fmt.format(exp.toLocal())}'),
+            style: Kv.t(11, color: q.isExpired ? Kv.red : (q.isFree ? Kv.green : Kv.muted)),
           ),
         ],
       );
@@ -393,6 +395,17 @@ class _ServersScreenState extends State<ServersScreen> {
                               Row(
                                 children: [
                                   Text(server.typeLabel, style: Kv.t(12, w: FontWeight.w600, color: pc)),
+                                  if (q.isFree) ...[
+                                    const SizedBox(width: 8),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0x293DDC97),
+                                        borderRadius: BorderRadius.circular(999),
+                                      ),
+                                      child: Text('GRATUIT', style: Kv.t(10.5, w: FontWeight.w700, color: Kv.green)),
+                                    ),
+                                  ],
                                   if (!q.available) ...[
                                     const SizedBox(width: 8),
                                     Container(
