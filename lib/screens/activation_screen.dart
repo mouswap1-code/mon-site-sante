@@ -30,11 +30,97 @@ class _ActivationScreenState extends State<ActivationScreen> {
   String _deviceId = 'Chargement...';
   bool _isLoading = false;
   String? _errorText;
+  FreeOffer? _freeOffer;
+  bool _freeLoading = false;
 
   @override
   void initState() {
     super.initState();
     _loadDeviceId();
+    _loadFreeOffer();
+  }
+
+  Future<void> _loadFreeOffer() async {
+    final offer = await widget.supabaseService.freeOffer();
+    if (mounted) setState(() => _freeOffer = offer);
+  }
+
+  /// Forfait gratuit quotidien : connexion sans code.
+  Future<void> _startFree() async {
+    if (_freeLoading || _isLoading) return;
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _freeLoading = true;
+      _errorText = null;
+    });
+    try {
+      final session = await widget.supabaseService.activateFree();
+      widget.vpnEngine.setSession(session);
+      if (mounted) widget.onActivated();
+    } catch (e) {
+      if (mounted) setState(() => _errorText = e.toString());
+    } finally {
+      if (mounted) setState(() => _freeLoading = false);
+    }
+  }
+
+  Widget _freeCard(FreeOffer offer) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 14),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(18),
+          onTap: (_freeLoading || _isLoading) ? null : _startFree,
+          child: Ink(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(18),
+              gradient: const LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [Color(0x332F8F5B), Color(0x14E2B04F)],
+              ),
+              border: Border.all(color: const Color(0x803DDC97)),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 42,
+                  height: 42,
+                  decoration: const BoxDecoration(shape: BoxShape.circle, color: Color(0x293DDC97)),
+                  child: _freeLoading
+                      ? const Padding(
+                          padding: EdgeInsets.all(11),
+                          child: CircularProgressIndicator(strokeWidth: 2.4, color: Kv.green),
+                        )
+                      : const Icon(Icons.card_giftcard_rounded, color: Kv.green, size: 22),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Connexion gratuite · ${offer.label}', style: Kv.g(15, FontWeight.w700, color: Kv.text)),
+                      const SizedBox(height: 3),
+                      Text(
+                        offer.serverNames.isEmpty
+                            ? 'Sans code, renouvelée chaque jour.'
+                            : 'Sans code, renouvelée chaque jour · ${offer.serverNames.join(', ')}',
+                        style: Kv.t(12, color: Kv.muted),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+                const Icon(Icons.chevron_right_rounded, color: Kv.green),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   Future<void> _loadDeviceId() async {
@@ -267,6 +353,7 @@ class _ActivationScreenState extends State<ActivationScreen> {
                             ),
                           ),
                         ),
+                        if (_freeOffer != null) _freeCard(_freeOffer!),
                         const SizedBox(height: 16),
                         Container(
                           padding: const EdgeInsets.symmetric(
