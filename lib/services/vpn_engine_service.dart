@@ -1,550 +1,1039 @@
-import 'package:flutter/material.dart';
-import 'package:intl/intl.dart';
+import 'dart:async';
+import 'dart:convert';
 
-import '../config/app_info.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
 import '../models/vpn_models.dart';
-import '../services/supabase_service.dart';
-import '../services/vpn_engine_service.dart';
-import '../theme/kamer_design.dart';
-import 'profile_screen.dart';
+import 'supabase_service.dart';
 
-/// Liste des serveurs (design doré KAMER VPN).
-class ServersScreen extends StatefulWidget {
-  final SupabaseService supabaseService;
-  final VpnEngineService vpnEngine;
-  final VoidCallback onSelectServer;
-  final VoidCallback onDeactivate;
+class VpnEngineService extends ChangeNotifier {
+  static const MethodChannel _nativeChannel = MethodChannel(
+    'com.tchiroma.vpn/engine',
+  );
 
-  const ServersScreen({
-    super.key,
-    required this.supabaseService,
-    required this.vpnEngine,
-    required this.onSelectServer,
-    required this.onDeactivate,
-  });
+  final SupabaseService _supabaseService;
+  int _lastTx = 0;
+  int _lastRx = 0;
+  bool _polling = false;
 
-  @override
-  State<ServersScreen> createState() => _ServersScreenState();
-}
+  ClientSession? _session;
+  VpnServer? _selectedServer;
+  VpnTunnelStatus _status = VpnTunnelStatus.disconnected;
+  VpnLiveStats _stats = const VpnLiveStats();
+  bool _killSwitchEnabled = false;
+  bool _usingNativeEngine = false;
+  String? _errorMessage;
+  String _generatedConfig = '';
+  DateTime? _lastSyncAt;
+  bool _isSyncing = false;
 
-class _ServersScreenState extends State<ServersScreen> {
-  bool _isRefreshing = false;
-  String _filter = 'Tous';
+  // Consommation (Go) pas encore envoyée au panel.
+  // (par serveur : la conso de chaque serveur est décomptée séparément)
+  final Map<String, double> _pendingGb = {};
+  String? _activeServerId; // serveur du tunnel en cours
+  SyncStatus _syncStatus = SyncStatus.ok;
+  String? _accessMessage;
+  String? _revokedMessage;
+  String? _syncError;
+  String? _crashReport;
+  bool _crashChecked = false;
 
-  Future<void> _refresh() async {
-    setState(() => _isRefreshing = true);
+  Timer? _statsTimer;
+  Timer? _pollTimer;
+
+  VpnEngineService(this._supabaseService) {
+    // Quand le VPN est actif, les requêtes vers le panel passent par le tunnel.
+    _supabaseService.tunnelActive = () => _status == VpnTunnelStatus.connected;
+  }
+
+  // ---- Conso pas encore envoyée : ajoutée à l'affichage et gardée sur le téléphone ----
+  static const String _prefPending = 'kamer_pending_gb';
+  int _ticksSinceSave = 0;
+
+  // Tunnel en cours (démarré par le service VPN, qui survit à la fermeture de l'appli)
+  int _tunnelStartedAt = 0;
+  static const String _prefCounted = 'kamer_counted_bytes';
+
+  Future<void> _saveCounted() async {
     try {
-      await widget.vpnEngine.syncNow();
-      final err = widget.vpnEngine.syncError;
-      if (err != null && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Actualisation échouée : $err')),
-        );
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _prefCounted,
+        jsonEncode({'startedAt': _tunnelStartedAt, 'tx': _lastTx, 'rx': _lastRx}),
+      );
+    } catch (_) {}
+  }
+
+  /// À l'ouverture de l'appli : si le VPN tourne encore (appli fermée puis
+  /// rouverte), on le retrouve, et on compte la conso faite pendant la fermeture.
+  Future<void> _attachToRunningTunnel() async {
+    try {
+      final m = await _nativeChannel.invokeMapMethod<String, dynamic>('getStats');
+      final s = _session;
+      if (m == null || s == null || _status == VpnTunnelStatus.connected) return;
+
+      final startedAt = (m['startedAt'] as num?)?.toInt() ?? 0;
+      final tx = (m['tx'] as num?)?.toInt() ?? 0;
+      final rx = (m['rx'] as num?)?.toInt() ?? 0;
+      final sid = m['serverId']?.toString();
+
+      // Octets déjà comptés pour ce tunnel avant la fermeture de l'appli
+      var countedTx = 0, countedRx = 0;
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final raw = prefs.getString(_prefCounted);
+        if (raw != null) {
+          final c = jsonDecode(raw) as Map;
+          if ((c['startedAt'] as num?)?.toInt() == startedAt) {
+            countedTx = (c['tx'] as num?)?.toInt() ?? 0;
+            countedRx = (c['rx'] as num?)?.toInt() ?? 0;
+          }
+        }
+      } catch (_) {}
+
+      if (sid != null && startedAt > 0) {
+        final missed = ((tx - countedTx).clamp(0, 1 << 50) + (rx - countedRx).clamp(0, 1 << 50)) /
+            (1024 * 1024 * 1024);
+        if (missed > 0) {
+          _pendingGb[sid] = (_pendingGb[sid] ?? 0) + missed;
+          final usage = Map<String, double>.from(s.device.serverUsage);
+          usage[sid] = (usage[sid] ?? 0) + missed;
+          _session = s.copyWith(
+            device: s.device.copyWith(dataUsedGb: s.device.dataUsedGb + missed, serverUsage: usage),
+          );
+          _savePending();
+        }
       }
-    } finally {
-      if (mounted) setState(() => _isRefreshing = false);
+      _tunnelStartedAt = startedAt;
+      _lastTx = tx;
+      _lastRx = rx;
+      _saveCounted();
+
+      if (m['phase'] == 'running') {
+        if (sid != null) {
+          for (final x in _session!.servers) {
+            if (x.id == sid) _selectedServer = x;
+          }
+        }
+        _activeServerId = sid ?? _selectedServer?.id;
+        _usingNativeEngine = true;
+        _status = VpnTunnelStatus.connected;
+        _startTimers();
+      }
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  ClientSession _withPending(ClientSession s) {
+    final pending = Map<String, double>.from(_pendingGb)..removeWhere((_, v) => v <= 0);
+    if (pending.isEmpty) return s;
+    final usage = Map<String, double>.from(s.device.serverUsage);
+    var total = s.device.dataUsedGb;
+    pending.forEach((k, v) {
+      usage[k] = (usage[k] ?? 0) + v;
+      total += v;
+    });
+    return s.copyWith(device: s.device.copyWith(dataUsedGb: total, serverUsage: usage));
+  }
+
+  Future<void> _savePending() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final codeId = _session?.code.id;
+      if (codeId == null || _pendingGb.isEmpty) {
+        await prefs.remove(_prefPending);
+      } else {
+        await prefs.setString(_prefPending, jsonEncode({'code': codeId, 'pending': _pendingGb}));
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _loadPending() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_prefPending);
+      final s = _session;
+      if (raw == null || s == null) return;
+      final m = jsonDecode(raw) as Map;
+      if (m['code']?.toString() != s.code.id.toString()) return;
+      (m['pending'] as Map).forEach((k, v) {
+        final d = double.tryParse(v.toString()) ?? 0;
+        if (d > 0) _pendingGb[k.toString()] = (_pendingGb[k.toString()] ?? 0) + d;
+      });
+      _session = _withPending(s);
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  ClientSession? get session => _session;
+  VpnServer? get selectedServer => _selectedServer;
+  VpnTunnelStatus get status => _status;
+  VpnLiveStats get stats => _stats;
+  bool get killSwitchEnabled => _killSwitchEnabled;
+  bool get usingNativeEngine => _usingNativeEngine;
+  String? get errorMessage => _errorMessage ?? _crashReport;
+  String get generatedConfig => _generatedConfig;
+  DateTime? get lastSyncAt => _lastSyncAt;
+  bool get isSyncing => _isSyncing;
+  SyncStatus get syncStatus => _syncStatus;
+
+  /// Message affiché quand le panel a suspendu l'accès (bloqué, expiré...).
+  String? get accessMessage => _accessMessage;
+
+  /// Dernière erreur réseau de synchronisation (null si tout va bien).
+  String? get syncError => _syncError;
+
+  bool get isConnected => _status == VpnTunnelStatus.connected;
+  bool get isBusy =>
+      _status == VpnTunnelStatus.connecting ||
+      _status == VpnTunnelStatus.disconnecting;
+
+  /// Retourne (une seule fois) le message d'un accès retiré par le panel.
+  String? takeRevokedMessage() {
+    final m = _revokedMessage;
+    _revokedMessage = null;
+    return m;
+  }
+
+  void setSession(ClientSession? newSession) {
+    // Nouveau code : la conso en attente de l'ancien code ne doit pas lui être comptée.
+    final firstLoad = _session == null && newSession != null;
+    if (newSession == null || (_session != null && _session!.code.id != newSession.code.id)) {
+      _pendingGb.clear();
+      _activeServerId = null;
+      _savePending();
     }
-  }
-
-  void _openProfile() {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => ProfileScreen(
-          supabaseService: widget.supabaseService,
-          vpnEngine: widget.vpnEngine,
-          onLoggedOut: widget.onDeactivate,
-        ),
-      ),
-    );
-  }
-
-  void _openConnection() {
-    if (widget.vpnEngine.selectedServer != null) widget.onSelectServer();
-  }
-
-  // ---------- En-tête ----------
-  Widget _header() {
-    return Row(
-      children: [
-        const SizedBox(width: 44, height: 44, child: Center(child: KvLogo(width: 42))),
-        const SizedBox(width: 12),
-        Expanded(child: KvGoldText(AppInfo.name, style: Kv.c(22, ls: 2))),
-        KvSquareButton(
-          onTap: _isRefreshing ? null : _refresh,
-          child: _isRefreshing
-              ? const SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(strokeWidth: 2.2, color: Kv.gold),
-                )
-              : const Icon(Icons.refresh_rounded, size: 22, color: Kv.gold),
-        ),
-      ],
-    );
-  }
-
-  // ---------- Carte du compte ----------
-  Widget _accountCard(ClientSession session) {
-    final engine = widget.vpnEngine;
-    final suspended = engine.accessMessage != null;
-    final name = session.code.nom.trim().isEmpty ? '?' : session.code.nom.trim();
-
-    final String badge;
-    final Color badgeColor;
-    final Color badgeBg;
-    if (suspended || session.device.isExpired) {
-      badge = suspended ? 'Suspendu' : 'Expiré';
-      badgeColor = Kv.red;
-      badgeBg = const Color(0x2EE5484D);
-    } else if (session.code.isFree) {
-      badge = 'Gratuit';
-      badgeColor = Kv.green;
-      badgeBg = const Color(0x241FBF7A);
-    } else if (session.code.isTest) {
-      badge = 'Essai gratuit';
-      badgeColor = Kv.goldText;
-      badgeBg = const Color(0x2EE2B04F);
-    } else if (session.isDemo) {
-      badge = 'Démo';
-      badgeColor = Kv.orange;
-      badgeBg = const Color(0x24F0A35E);
+    _session = newSession;
+    if (firstLoad) _loadPending();
+    if (newSession != null && newSession.servers.isNotEmpty) {
+      if (_selectedServer == null ||
+          !newSession.servers.any((s) => s.id == _selectedServer!.id)) {
+        _selectedServer = newSession.servers.first;
+      }
+      _generatedConfig = generateServerConfig(_selectedServer!);
     } else {
-      badge = 'Actif';
-      badgeColor = Kv.green;
-      badgeBg = const Color(0x241FBF7A);
+      _selectedServer = null;
+      _generatedConfig = '';
     }
 
-    // Un essai peut durer quelques heures : on affiche aussi l'heure.
-    final fmt = DateFormat(session.code.isTest ? 'dd/MM HH:mm' : 'dd/MM/yyyy');
-    final exp = session.device.expiresAt;
-    final expText = exp == null
-        ? 'Illimitée'
-        : (session.device.isExpired ? 'Expiré le ${fmt.format(exp.toLocal())}' : fmt.format(exp.toLocal()));
+    if (newSession == null) {
+      _pollTimer?.cancel();
+      _pollTimer = null;
+      _accessMessage = null;
+      _syncStatus = SyncStatus.ok;
+      _pendingGb.clear();
+    } else {
+      _pollTimer ??= Timer.periodic(const Duration(seconds: 45), (_) {
+        syncNow();
+      });
+      if (!_crashChecked) {
+        _crashChecked = true;
+        _checkLastCrash();
+        Future<void>.delayed(const Duration(milliseconds: 400), _attachToRunningTunnel);
+      }
+    }
+    notifyListeners();
+  }
 
-    Widget tile(String label, String value, Color valueColor) => Expanded(
-          child: Container(
-            padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-            decoration: BoxDecoration(color: Kv.darkTile, borderRadius: BorderRadius.circular(14)),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(label, style: Kv.t(11, color: Kv.muted)),
-                const SizedBox(height: 2),
-                Text(value, style: Kv.t(14, w: FontWeight.w600, color: valueColor)),
-              ],
-            ),
-          ),
+  /// Affiche la cause du dernier arrêt anormal de l'application (s'il y en a eu).
+  Future<void> _checkLastCrash() async {
+    try {
+      final r = await _nativeChannel.invokeMethod<String>('lastCrash');
+      if (r != null && r.trim().isNotEmpty) {
+        final t = r.length > 1500 ? r.substring(0, 1500) : r;
+        _crashReport = 'Rapport du dernier arrêt (envoyez une capture) :\n$t';
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
+  void selectServer(VpnServer server) {
+    _selectedServer = server;
+    _generatedConfig = generateServerConfig(server);
+    _errorMessage = null;
+    notifyListeners();
+  }
+
+  void toggleKillSwitch(bool enabled) {
+    _killSwitchEnabled = enabled;
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------------
+  // Génération des configurations (selon les types du panel)
+  // ---------------------------------------------------------------------
+
+  String generateServerConfig(VpnServer server) {
+    switch (server.protocol) {
+      case 'v2ray':
+        return _v2rayConfig(server);
+      case 'slowdns':
+        return _slowDnsConfig(server);
+      case 'hysteria':
+        return _hysteriaConfig(server);
+      case 'udp':
+        return _udpConfig(server);
+    }
+    return _sshProfile(server);
+  }
+
+  String _v2rayConfig(VpnServer server) {
+    if (server.v2rayJson.trim().isNotEmpty) {
+      try {
+        final parsed = jsonDecode(server.v2rayJson);
+        return const JsonEncoder.withIndent('  ').convert(parsed);
+      } catch (_) {
+        return server.v2rayJson;
+      }
+    }
+    final v2rayMap = {
+      'inbounds': [
+        {
+          'port': 10808,
+          'protocol': 'socks',
+          'settings': {'auth': 'noauth', 'udp': true},
+        },
+      ],
+      'outbounds': [
+        {
+          'protocol': 'vless',
+          'settings': {
+            'vnext': [
+              {
+                'address': server.serverIp,
+                'port': int.tryParse(server.serverPort) ?? 443,
+                'users': [
+                  {
+                    'id': server.serverUser.isNotEmpty
+                        ? server.serverUser
+                        : 'tchiroma-uuid',
+                    'encryption': 'none',
+                  },
+                ],
+              },
+            ],
+          },
+          'streamSettings': {
+            'network': 'ws',
+            'security': 'tls',
+            'tlsSettings': {
+              'serverName': server.sni.isNotEmpty ? server.sni : server.wsHost,
+            },
+            'wsSettings': {
+              'path': server.wsPath,
+              'headers': {
+                'Host':
+                    server.wsHost.isNotEmpty ? server.wsHost : server.serverIp,
+              },
+            },
+          },
+        },
+      ],
+    };
+    return const JsonEncoder.withIndent('  ').convert(v2rayMap);
+  }
+
+  String _slowDnsConfig(VpnServer server) {
+    final ns = server.nameServer.isNotEmpty
+        ? server.nameServer
+        : 'ns1.tchiroma.net';
+    return [
+      '# TCHIROMA SlowDNS Config',
+      'server_name=${server.nom}',
+      'dns_nameserver=$ns',
+      if (server.slowChave.isNotEmpty) 'public_key=${server.slowChave}',
+      'tunnel_host=${server.serverIp}',
+      'tunnel_port=${server.serverPort}',
+      'ssh_user=${server.serverUser}',
+      'ssh_pass=${server.serverPass}',
+      'mtu=1280',
+    ].join('\n');
+  }
+
+  String _hysteriaConfig(VpnServer server) {
+    final Map<String, dynamic> hysteriaMap = {
+      'server': server.hysteriaServer.isNotEmpty
+          ? server.hysteriaServer
+          : '${server.serverIp}:${server.serverPort}',
+      'auth':
+          server.hysteriaAuth.isNotEmpty ? server.hysteriaAuth : server.serverUser,
+      'tls': {
+        'sni': server.hysteriaSni.isNotEmpty ? server.hysteriaSni : 'bing.com',
+        'insecure': true,
+      },
+      'bandwidth': {'up': '50 mbps', 'down': '150 mbps'},
+      'socks5': {'listen': '127.0.0.1:10808'},
+      if (server.hysteriaReceiveWindow.isNotEmpty)
+        'receiveWindow': server.hysteriaReceiveWindow,
+    };
+    return const JsonEncoder.withIndent('  ').convert(hysteriaMap);
+  }
+
+  String _udpConfig(VpnServer server) {
+    return [
+      '# TCHIROMA UDP Profile',
+      'profile_name=${server.nom}',
+      'server=${server.udpServer.isNotEmpty ? server.udpServer : '${server.serverIp}:${server.serverPort}'}',
+      if (server.udpAuth.isNotEmpty) 'auth=${server.udpAuth}',
+      if (server.udpObfs.isNotEmpty) 'obfs=${server.udpObfs}',
+      if (server.udpBuffer.isNotEmpty) 'buffer=${server.udpBuffer}',
+      if (server.udpDown.isNotEmpty) 'down=${server.udpDown}',
+      if (server.udpUp.isNotEmpty) 'up=${server.udpUp}',
+    ].join('\n');
+  }
+
+  String _sshProfile(VpnServer server) {
+    final p = server.protocol;
+    final isWs = p == 'websocket';
+    final isRt = p == 'request';
+
+    final host = isWs
+        ? (server.wsHost.isNotEmpty ? server.wsHost : server.serverIp)
+        : isRt
+            ? (server.rtHost.isNotEmpty ? server.rtHost : server.serverIp)
+            : server.serverIp;
+
+    String rawPayload;
+    if (isWs) {
+      rawPayload =
+          server.wsPayload.isNotEmpty ? server.wsPayload : server.payload;
+      if (rawPayload.isEmpty) {
+        rawPayload =
+            'GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]';
+      }
+    } else if (isRt) {
+      rawPayload =
+          server.rtPayload.isNotEmpty ? server.rtPayload : server.payload;
+    } else {
+      rawPayload = server.payload;
+    }
+
+    final resolvedPayload = rawPayload
+        .replaceAll('[host]', host)
+        .replaceAll('[sni]', server.sni)
+        .replaceAll('[crlf]', r'\r\n');
+
+    return [
+      '# TCHIROMA ${server.typeLabel} Profile',
+      'profile_name=${server.nom}',
+      'server_ip=${server.serverIp}',
+      'ssh_port=${server.serverPort}',
+      if (p == 'ssh_ssl' || p == 'ssh_ssl_payload')
+        'ssl_port=${server.sslPort}',
+      if (server.sni.isNotEmpty) 'sni=${server.sni}',
+      if (p == 'ssh_proxy' && server.proxyIp.isNotEmpty)
+        'proxy=${server.proxyIp}:${server.proxyPort}',
+      if (isWs) 'ws_host=$host',
+      if (isWs) 'ws_port=${server.wsPort}',
+      if (isWs) 'ws_path=${server.wsPath}',
+      if (isWs && server.wsBackend.isNotEmpty)
+        'ws_backend=${server.wsBackend}',
+      if (isWs && server.wsExtraHeaders.isNotEmpty)
+        'ws_headers=${server.wsExtraHeaders}',
+      if (isRt) 'request_host=$host:${server.rtPort}',
+      'username=${server.serverUser}',
+      if (resolvedPayload.isNotEmpty) 'payload=$resolvedPayload',
+    ].join('\n');
+  }
+
+  // ---------------------------------------------------------------------
+  // Synchronisation avec le panel
+  // ---------------------------------------------------------------------
+
+  /// Interroge Supabase et applique la réponse. Retourne true si l'accès
+  /// est valide. Lève une exception en cas d'erreur réseau.
+  Future<bool> _refreshAccess({double delta = 0, String? serverId}) async {
+    final s = _session;
+    if (s == null) return false;
+    if (s.pendingActivation) return _confirmOfflineActivation(s);
+
+    final result = await _supabaseService.syncSession(
+      s,
+      deltaGb: delta,
+      serverId: serverId ?? _activeServerId ?? _selectedServer?.id,
+    );
+    if (_session == null) return false; // déconnecté pendant l'attente
+
+    _lastSyncAt = DateTime.now();
+    await _applySync(result);
+    return result.isOk;
+  }
+
+  /// Code activé hors ligne : on l'enregistre maintenant auprès du panel
+  /// (liaison à cet appareil). Erreur réseau = on réessaiera plus tard.
+  Future<bool> _confirmOfflineActivation(ClientSession s) async {
+    try {
+      final fresh = await _supabaseService.activateCode(s.code.code);
+      if (_session == null) return false;
+      _lastSyncAt = DateTime.now();
+      _syncStatus = SyncStatus.ok;
+      _accessMessage = null;
+      final previousId = _selectedServer?.id;
+      _session = _withPending(fresh);
+      if (fresh.servers.isNotEmpty) {
+        _selectedServer = fresh.servers.firstWhere(
+          (x) => x.id == previousId,
+          orElse: () => fresh.servers.first,
+        );
+        _generatedConfig = generateServerConfig(_selectedServer!);
+      }
+      notifyListeners();
+      return true;
+    } on SupabaseException catch (e) {
+      if (e.message.startsWith('Impossible de joindre')) rethrow; // hors ligne
+      // Refus du panel (code déjà utilisé, supprimé, bloqué...) : accès retiré.
+      await _revoke(e.message);
+      return false;
+    }
+  }
+
+  Future<void> _applySync(SyncResult result) async {
+    _syncStatus = result.status;
+
+    if (result.isRevoked) {
+      await _revoke(result.message);
+      return;
+    }
+
+    final previousId = _selectedServer?.id;
+    final fresh = result.session;
+    if (fresh != null) {
+      _session = _withPending(fresh);
+      if (fresh.servers.isNotEmpty) {
+        _selectedServer = fresh.servers.firstWhere(
+          (s) => s.id == previousId,
+          orElse: () => fresh.servers.first,
+        );
+        _generatedConfig = generateServerConfig(_selectedServer!);
+      } else {
+        _selectedServer = null;
+        _generatedConfig = '';
+      }
+    }
+
+    if (result.isOk) {
+      _accessMessage = null;
+      final active = _activeServerId;
+      if (_status == VpnTunnelStatus.connected && active != null && _session != null) {
+        final q = _session!.quotaState(active);
+        if (!q.available) {
+          await _handleForcedTermination(
+            _quotaCutMessage(q),
+          );
+          return;
+        }
+      }
+      if (_status == VpnTunnelStatus.connected &&
+          previousId != null &&
+          _selectedServer?.id != previousId) {
+        await _handleForcedTermination(
+          'Ce serveur n\'est plus disponible pour votre compte.',
+        );
+        return;
+      }
+    } else {
+      _accessMessage = result.message;
+      final active = _activeServerId;
+      final onFree = active != null && (_session?.isFreeExtra(active) ?? false);
+      if (_status == VpnTunnelStatus.connected) {
+        if (onFree && result.status != SyncStatus.blocked) {
+          // Abonnement expiré/épuisé mais connecté au serveur gratuit : on continue
+          // tant qu'il reste des Mo gratuits aujourd'hui.
+          final q = _session!.quotaState(active);
+          if (!q.available) {
+            await _handleForcedTermination(_quotaCutMessage(q));
+            return;
+          }
+        } else {
+          await _handleForcedTermination(result.message);
+          return;
+        }
+      }
+    }
+    notifyListeners();
+  }
+
+  /// Accès retiré (code supprimé, réinitialisé, appareil supprimé) :
+  /// on coupe tout et on retourne à l'écran d'activation.
+  Future<void> _revoke(String message) async {
+    _statsTimer?.cancel();
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    try {
+      await _nativeChannel.invokeMethod<void>('stopVpn');
+    } catch (_) {}
+    await _supabaseService.clearSession();
+
+    _session = null;
+    _selectedServer = null;
+    _generatedConfig = '';
+    _status = VpnTunnelStatus.disconnected;
+    _stats = const VpnLiveStats();
+    _errorMessage = null;
+    _accessMessage = null;
+    _pendingGb.clear();
+    _revokedMessage = message;
+    notifyListeners();
+  }
+
+  /// Message quand le quota coupe le tunnel.
+  String _quotaCutMessage(ServerQuotaState q) => q.isFree
+      ? (q.blockReason ?? 'Forfait gratuit du jour épuisé.')
+      : '${q.blockReason} Tunnel fermé. Choisissez un autre serveur.';
+
+  /// Forfait gratuit : à l'heure du renouvellement, le compteur du jour repart
+  /// à zéro dans l'appli, même sans internet (le panel fait de même de son côté).
+  bool _rollFreeDay() {
+    final s = _session;
+    if (s == null) return false;
+    if (!s.code.isFree) return _rollFreeExtras(s);
+    final at = s.code.freeResetsAt;
+    final now = DateTime.now();
+    if (at == null || now.isBefore(at)) return false;
+    var next = at;
+    while (!now.isBefore(next)) {
+      next = next.add(const Duration(days: 1));
+    }
+    _pendingGb.clear(); // la conso d'hier ne compte pas pour aujourd'hui
+    _session = s.copyWith(
+      code: s.code.withFreeResetsAt(next),
+      device: s.device.copyWith(dataUsedGb: 0, serverUsage: const {}),
+    );
+    if (_syncStatus == SyncStatus.quota) {
+      _syncStatus = SyncStatus.ok;
+      _accessMessage = null;
+    }
+    _savePending();
+    _supabaseService.saveSession(_session!);
+    return true;
+  }
+
+  /// Client avec code : remet à zéro le compteur des serveurs gratuits offerts.
+  bool _rollFreeExtras(ClientSession s) {
+    final at = s.code.freeResetsAt;
+    final now = DateTime.now();
+    if (at == null || now.isBefore(at) || !s.servers.any((x) => x.isFreeServer)) return false;
+    var next = at;
+    while (!now.isBefore(next)) {
+      next = next.add(const Duration(days: 1));
+    }
+    final usage = Map<String, double>.from(s.device.serverUsage);
+    for (final x in s.servers) {
+      if (x.isFreeServer) {
+        usage.remove(x.id);
+        _pendingGb.remove(x.id);
+      }
+    }
+    _session = s.copyWith(
+      code: s.code.withFreeResetsAt(next, usedMb: 0),
+      device: s.device.copyWith(serverUsage: usage),
+    );
+    _savePending();
+    _supabaseService.saveSession(_session!);
+    return true;
+  }
+
+  Future<void> syncNow() async {
+    if (_session == null || _isSyncing) return;
+    _rollFreeDay();
+
+    _isSyncing = true;
+    _syncError = null;
+    notifyListeners();
+
+    try {
+      // Activation hors ligne à confirmer d'abord (sinon la conso ne peut pas être envoyée).
+      if (_session?.pendingActivation == true) {
+        await _refreshAccess();
+        if (_session == null || _session!.pendingActivation) return;
+      }
+      final pending = Map<String, double>.from(_pendingGb)
+        ..removeWhere((_, v) => v <= 0);
+      if (pending.isEmpty) {
+        await _refreshAccess();
+      } else {
+        // Une synchro par serveur consommé : chaque quota reçoit sa propre conso.
+        for (final e in pending.entries) {
+          final left = (_pendingGb[e.key] ?? 0) - e.value;
+          if (left <= 1e-9) {
+            _pendingGb.remove(e.key);
+          } else {
+            _pendingGb[e.key] = left;
+          }
+          try {
+            await _refreshAccess(delta: e.value, serverId: e.key);
+          } catch (_) {
+            _pendingGb[e.key] = (_pendingGb[e.key] ?? 0) + e.value; // pas envoyé : on le garde
+            rethrow;
+          }
+          if (_session == null) break;
+        }
+      }
+    } on SupabaseException catch (e) {
+      _syncError = e.message; // hors ligne : on réessaiera à la prochaine synchro
+    } catch (e) {
+      _syncError = e.toString();
+    } finally {
+      _isSyncing = false;
+      _savePending();
+      notifyListeners();
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Connexion
+  // ---------------------------------------------------------------------
+
+  Future<void> connect() async {
+    if (_session == null || _selectedServer == null) {
+      _errorMessage = 'Aucun serveur sélectionné.';
+      _status = VpnTunnelStatus.error;
+      notifyListeners();
+      return;
+    }
+
+    _errorMessage = null;
+    _crashReport = null;
+    _rollFreeDay();
+    _status = VpnTunnelStatus.connecting;
+    notifyListeners();
+
+    try {
+      // Connexion immédiate avec la dernière situation connue du panel.
+      // La vérification Supabase se fait juste après, en arrière-plan :
+      // si le panel a bloqué l'accès, le tunnel est coupé aussitôt.
+      final cur = _session;
+      if (cur == null) return;
+      // Serveur gratuit offert en plus : utilisable même si l'abonnement est expiré.
+      final freeExtra = _selectedServer != null && cur.isFreeExtra(_selectedServer!.id);
+      if (!freeExtra && cur.code.isExpired) {
+        _status = VpnTunnelStatus.error;
+        _errorMessage = 'Votre code a expiré.';
+        notifyListeners();
+        return;
+      }
+      if (!freeExtra && cur.device.isExpired) {
+        _status = VpnTunnelStatus.error;
+        _errorMessage = 'L\'abonnement de cet appareil a expiré.';
+        notifyListeners();
+        return;
+      }
+      if (!freeExtra && _syncStatus != SyncStatus.ok && _accessMessage != null) {
+        // Accès suspendu lors de la dernière synchro : on revérifie d'abord.
+        bool ok = false;
+        try {
+          ok = await _refreshAccess();
+        } on SupabaseException catch (_) {
+          ok = false;
+        }
+        if (_session == null) return;
+        if (!ok) {
+          _status = VpnTunnelStatus.error;
+          _errorMessage = _accessMessage ?? 'Accès refusé.';
+          notifyListeners();
+          return;
+        }
+      }
+
+      final server = _selectedServer;
+      if (server == null) {
+        _status = VpnTunnelStatus.error;
+        _errorMessage = 'Ce serveur n\'est plus disponible pour votre compte.';
+        notifyListeners();
+        return;
+      }
+
+      final qs = _session!.quotaState(server.id);
+      if (!qs.available) {
+        _status = VpnTunnelStatus.error;
+        _errorMessage = qs.blockReason;
+        notifyListeners();
+        return;
+      }
+
+      _generatedConfig = generateServerConfig(server);
+
+      final native = _nativeConfig(server);
+      if (native == null) {
+        _status = VpnTunnelStatus.error;
+        _errorMessage =
+            'Le protocole ${server.typeLabel} n\'est pas encore disponible dans cette version.';
+        notifyListeners();
+        return;
+      }
+
+      try {
+        await _nativeChannel.invokeMethod<bool>('startVpn', {
+          'serverName': server.nom,
+          'cfg': jsonEncode({
+            ...native,
+            'serverId': server.id,
+            // Garde-fous appliqués par le service même si l'appli est fermée
+            'bytesLimit': qs.unlimited ? 0 : (qs.remainingGo * 1024 * 1024 * 1024).round(),
+            'expiresAtMs': freeExtra ? 0 : (_limitDate(_session!, qs)?.millisecondsSinceEpoch ?? 0),
+          }),
+        });
+      } on PlatformException catch (e) {
+        _status = VpnTunnelStatus.error;
+        _errorMessage = e.message ?? 'Connexion impossible.';
+        notifyListeners();
+        return;
+      } on MissingPluginException {
+        _status = VpnTunnelStatus.error;
+        _errorMessage =
+            'Moteur VPN natif absent : installez l\'APK construit par GitHub Actions.';
+        notifyListeners();
+        return;
+      }
+
+      _usingNativeEngine = true;
+      _activeServerId = server.id;
+      _tunnelStartedAt = 0;
+      _lastTx = 0;
+      _lastRx = 0;
+      _status = VpnTunnelStatus.connected;
+      _stats = const VpnLiveStats();
+      _startTimers();
+      notifyListeners();
+      unawaited(syncNow()); // vérification du panel sans bloquer l'affichage
+    } catch (e) {
+      _status = VpnTunnelStatus.error;
+      _errorMessage = e.toString();
+      notifyListeners();
+    }
+  }
+
+  void _startTimers() {
+    _statsTimer?.cancel();
+
+    _statsTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
+      if (_status != VpnTunnelStatus.connected || _polling) return;
+      _polling = true;
+      try {
+        final m = await _nativeChannel
+            .invokeMapMethod<String, dynamic>('getStats');
+        if (m == null || _status != VpnTunnelStatus.connected) return;
+
+        if (m['phase'] != 'running') {
+          await _handleForcedTermination(
+            (m['error'] as String?) ?? 'Tunnel VPN interrompu.',
+          );
+          return;
+        }
+
+        final tx = (m['tx'] as num?)?.toInt() ?? 0;
+        final rx = (m['rx'] as num?)?.toInt() ?? 0;
+        final startedAt = (m['startedAt'] as num?)?.toInt() ?? 0;
+        if (startedAt > 0 && startedAt != _tunnelStartedAt) _tunnelStartedAt = startedAt;
+        final dTx = tx >= _lastTx ? tx - _lastTx : 0;
+        final dRx = rx >= _lastRx ? rx - _lastRx : 0;
+        _lastTx = tx;
+        _lastRx = rx;
+
+        _stats = VpnLiveStats(
+          pingMs: (m['pingMs'] as num?)?.toInt() ?? 0,
+          downloadKbps: dRx * 8 / 1000,
+          uploadKbps: dTx * 8 / 1000,
+          sessionBytes: tx + rx,
+          duration: _tunnelStartedAt > 0
+              ? DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(_tunnelStartedAt))
+              : _stats.duration + const Duration(seconds: 1),
         );
 
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(22),
-        border: Border.all(color: Kv.borderStrong),
-        gradient: const LinearGradient(
-          begin: Alignment(-0.6, -1),
-          end: Alignment(0.6, 1),
-          colors: [Color(0x29E2B04F), Color(0xE61E1913)],
-          stops: [0, 0.55],
-        ),
-      ),
-      child: Column(
-        children: [
-          Row(
-            children: [
-              Container(
-                width: 40,
-                height: 40,
-                decoration: BoxDecoration(
-                  color: const Color(0xFF1B1712),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: const Color(0x73E2B04F)),
-                ),
-                alignment: Alignment.center,
-                child: Text(name[0].toUpperCase(), style: Kv.c(17, color: Kv.goldText, ls: 0)),
+        _rollFreeDay();
+        final currentSession = _session;
+        final sid = _activeServerId;
+        if (currentSession != null && sid != null) {
+          final addedGb = (dTx + dRx) / (1024 * 1024 * 1024);
+          if (addedGb > 0) {
+            _pendingGb[sid] = (_pendingGb[sid] ?? 0) + addedGb;
+            if (++_ticksSinceSave >= 10) {
+              _ticksSinceSave = 0;
+              _saveCounted();
+              _savePending();
+            }
+            final usage = Map<String, double>.from(currentSession.device.serverUsage);
+            usage[sid] = (usage[sid] ?? 0) + addedGb;
+            _session = currentSession.copyWith(
+              device: currentSession.device.copyWith(
+                dataUsedGb: currentSession.device.dataUsedGb + addedGb,
+                serverUsage: usage,
               ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Text(name.toUpperCase(), maxLines: 1, overflow: TextOverflow.ellipsis, style: Kv.c(18, ls: 1)),
-              ),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                decoration: BoxDecoration(color: badgeBg, borderRadius: BorderRadius.circular(999)),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(width: 6, height: 6, decoration: BoxDecoration(shape: BoxShape.circle, color: badgeColor)),
-                    const SizedBox(width: 6),
-                    Text(badge, style: Kv.t(12, w: FontWeight.w600, color: badgeColor)),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          Row(
-            children: [
-              if (session.code.isFree) ...[
-                tile('Renouvellement',
-                    session.code.freeResetsAt == null ? 'Chaque jour' : DateFormat('dd/MM HH:mm').format(session.code.freeResetsAt!.toLocal()),
-                    Kv.goldLight),
-                const SizedBox(width: 8),
-                tile('Utilisé aujourd\'hui', '${Kv.go(session.device.dataUsedGb)} / ${Kv.go(session.code.freeDailyMb / 1024)}',
-                    session.device.dataUsedGb * 1024 >= session.code.freeDailyMb ? Kv.red : Kv.text),
-              ] else ...[
-                tile(session.code.isTest ? 'Fin de l\'essai' : 'Expiration appareil', expText, session.device.isExpired ? Kv.red : Kv.goldLight),
-                const SizedBox(width: 8),
-                tile('Données utilisées', Kv.go(session.device.dataUsedGb), Kv.text),
-              ],
-            ],
-          ),
-          if (session.code.isFree && session.code.freeMessage != null) ...[
-            const SizedBox(height: 8),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-              decoration: BoxDecoration(
-                color: const Color(0x14E2B04F),
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: Kv.border),
-              ),
-              child: Text(session.code.freeMessage!, style: Kv.t(12, w: FontWeight.w500, color: Kv.goldText)),
-            ),
-          ],
-          const SizedBox(height: 8),
-          Container(
-            padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-            decoration: BoxDecoration(color: Kv.darkTile, borderRadius: BorderRadius.circular(14)),
-            child: Row(
-              children: [
-                const Icon(Icons.smartphone_rounded, size: 16, color: Kv.muted),
-                const SizedBox(width: 10),
-                Text('Appareil', style: Kv.t(11, color: Kv.muted)),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    session.device.deviceId,
-                    textAlign: TextAlign.right,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontFamily: Kv.mono, fontSize: 12, fontWeight: FontWeight.w500, color: Kv.text),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
+            );
+          }
+
+          // Quota de CE serveur uniquement.
+          final q = _session!.quotaState(sid);
+          if (q.isExhausted) {
+            await _handleForcedTermination(
+              _quotaCutMessage(q),
+            );
+            return;
+          }
+        }
+        notifyListeners();
+      } catch (_) {
+        // appel natif indisponible : on réessaie au prochain tick
+      } finally {
+        _polling = false;
+      }
+    });
   }
 
-  // ---------- Filtres ----------
-  Widget _filters(List<String> labels) {
-    return Container(
-      padding: const EdgeInsets.all(4),
-      decoration: Kv.cardBox(radius: 14),
-      child: Row(
-        children: [
-          for (final l in labels)
-            Expanded(
-              child: GestureDetector(
-                onTap: () => setState(() => _filter = l),
-                child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 180),
-                  height: 36,
-                  margin: const EdgeInsets.symmetric(horizontal: 3),
-                  decoration: BoxDecoration(
-                    gradient: _filter == l ? Kv.goldButton : null,
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  alignment: Alignment.center,
-                  child: Text(
-                    l,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Kv.t(13, w: FontWeight.w600, color: _filter == l ? Kv.ink : Kv.muted),
-                  ),
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
+  int _port(String v, int def) => int.tryParse(v.trim()) ?? def;
+
+  /// Première date qui coupe l'accès : serveur, appareil ou code.
+  DateTime? _limitDate(ClientSession s, ServerQuotaState q) {
+    final dates = <DateTime>[
+      if (q.expiresAt != null) q.expiresAt!,
+      if (s.device.expiresAt != null) s.device.expiresAt!,
+      if (s.code.effectiveExpiry != null) s.code.effectiveExpiry!,
+    ];
+    if (dates.isEmpty) return null;
+    dates.sort();
+    return dates.first;
   }
 
-  // ---------- Carte d'un serveur ----------
-  Widget _serverCard(ClientSession session, VpnServer server) {
-    final q = session.quotaState(server.id);
-    final selected = widget.vpnEngine.selectedServer?.id == server.id;
-    final pc = Kv.protocolColor(server.protocol);
-    final fmt = DateFormat('dd/MM/yyyy');
-    final exp = q.expiresAt;
+  /// Configuration envoyée au moteur natif, ou null si le protocole
+  /// n'est pas encore pris en charge.
+  Map<String, dynamic>? _nativeConfig(VpnServer s) {
+    final p = s.protocol;
 
-    Widget usage;
-    if (q.unlimited) {
-      usage = Row(
-        children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            decoration: BoxDecoration(gradient: Kv.goldButton, borderRadius: BorderRadius.circular(999)),
-            child: Text('∞ Illimité', style: Kv.t(12, w: FontWeight.w700, color: Kv.ink)),
-          ),
-          const SizedBox(width: 10),
-          Expanded(child: Text('${Kv.go(q.usedGo)} utilisés', style: Kv.t(12, color: Kv.muted))),
-          if (exp != null)
-            Text('Exp. ${fmt.format(exp.toLocal())}', style: Kv.t(11, color: q.isExpired ? Kv.red : Kv.muted)),
-        ],
-      );
-    } else {
-      usage = Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text.rich(TextSpan(
-                  text: Kv.go(q.usedGo),
-                  style: Kv.t(12, w: FontWeight.w600, color: Kv.text),
-                  children: [TextSpan(text: ' / ${Kv.go(q.quotaGo)}', style: Kv.t(12, color: Kv.muted))],
-                )),
-              ),
-              Text(
-                q.isExhausted ? (q.isFree ? 'Épuisé aujourd\'hui' : 'Quota épuisé') : '${Kv.go(q.remainingGo)} restants',
-                style: Kv.t(12, w: FontWeight.w600, color: q.isExhausted ? Kv.red : Kv.goldText),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          LayoutBuilder(
-            builder: (context, c) => Stack(
-              children: [
-                Container(
-                  height: 6,
-                  decoration: BoxDecoration(color: const Color(0x66000000), borderRadius: BorderRadius.circular(999)),
-                ),
-                Container(
-                  height: 6,
-                  width: q.fraction <= 0 ? 0.0 : (c.maxWidth * q.fraction).clamp(6.0, c.maxWidth).toDouble(),
-                  decoration: BoxDecoration(
-                    gradient: q.available
-                        ? Kv.goldBar
-                        : const LinearGradient(colors: [Kv.red, Kv.redBase]),
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            q.isFree
-                ? 'Gratuit chaque jour · ${freeRenewText(q.freeResetsAt)}'
-                : (exp == null ? 'Sans date limite' : '${q.isExpired ? 'Expiré le' : 'Expire le'} ${fmt.format(exp.toLocal())}'),
-            style: Kv.t(11, color: q.isExpired ? Kv.red : (q.isFree ? Kv.green : Kv.muted)),
-          ),
-        ],
-      );
+    if (p == 'v2ray') {
+      return {'engine': 'xray', 'xray': _v2rayConfig(s)};
     }
 
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Container(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(20),
-          boxShadow: selected ? const [BoxShadow(color: Color(0x2ED9A441), blurRadius: 30, offset: Offset(0, 10))] : null,
-        ),
-        child: Material(
-          color: Colors.transparent,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(20),
-            side: BorderSide(color: selected ? Kv.goldDeep : Kv.border, width: 1.5),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: Ink(
-            decoration: BoxDecoration(
-              color: selected ? null : Kv.card,
-              gradient: selected
-                  ? const LinearGradient(
-                      begin: Alignment(-0.6, -1),
-                      end: Alignment(0.6, 1),
-                      colors: [Color(0x24E2B04F), Kv.cardStrong],
-                      stops: [0, 0.6],
-                    )
-                  : null,
-            ),
-            child: InkWell(
-              onTap: () {
-                widget.vpnEngine.selectServer(server);
-                widget.onSelectServer();
-              },
-              child: Padding(
-                padding: const EdgeInsets.all(14),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
-                      children: [
-                        KvFlag(server.flag),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(server.nom, maxLines: 1, overflow: TextOverflow.ellipsis, style: Kv.g(16, FontWeight.w600)),
-                              const SizedBox(height: 2),
-                              Row(
-                                children: [
-                                  Text(server.typeLabel, style: Kv.t(12, w: FontWeight.w600, color: pc)),
-                                  if (q.isFree) ...[
-                                    const SizedBox(width: 8),
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                                      decoration: BoxDecoration(
-                                        color: const Color(0x293DDC97),
-                                        borderRadius: BorderRadius.circular(999),
-                                      ),
-                                      child: Text('GRATUIT', style: Kv.t(10.5, w: FontWeight.w700, color: Kv.green)),
-                                    ),
-                                  ],
-                                  if (!q.available) ...[
-                                    const SizedBox(width: 8),
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                                      decoration: BoxDecoration(
-                                        color: const Color(0x2EE5484D),
-                                        borderRadius: BorderRadius.circular(999),
-                                      ),
-                                      child: Text(
-                                        q.isExpired ? 'Expiré' : 'Épuisé',
-                                        style: Kv.t(10.5, w: FontWeight.w700, color: Kv.red),
-                                      ),
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            ],
-                          ),
-                        ),
-                        Container(
-                          width: 22,
-                          height: 22,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            border: Border.all(color: selected ? Kv.gold : Kv.radioOff, width: 2),
-                          ),
-                          alignment: Alignment.center,
-                          child: selected
-                              ? Container(
-                                  width: 10,
-                                  height: 10,
-                                  decoration: const BoxDecoration(shape: BoxShape.circle, color: Kv.gold),
-                                )
-                              : null,
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    usage,
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
+    String connectHost = s.serverIp;
+    int connectPort = _port(s.serverPort, 22);
+    bool tls = false;
+    String sni = s.sni;
+    String payload = '';
+    String payloadHost = s.serverIp;
+
+    switch (p) {
+      case 'ssh':
+        break;
+      case 'ssh_ssl':
+        connectPort = _port(s.sslPort, 443);
+        tls = true;
+        break;
+      case 'ssh_ssl_payload':
+        connectPort = _port(s.sslPort, 443);
+        tls = true;
+        payload = s.payload;
+        break;
+      case 'websocket':
+        connectHost = s.wsHost.isNotEmpty ? s.wsHost : s.serverIp;
+        connectPort = _port(s.wsPort, 80);
+        tls = connectPort == 443;
+        payloadHost = connectHost;
+        payload = s.wsPayload.isNotEmpty ? s.wsPayload : s.payload;
+        if (payload.isEmpty) {
+          final path = s.wsPath.isNotEmpty ? s.wsPath : '/';
+          payload = 'GET $path HTTP/1.1[crlf]Host: [host][crlf]'
+              'Upgrade: websocket[crlf]Connection: Upgrade[crlf]'
+              '${s.wsExtraHeaders.isNotEmpty ? '${s.wsExtraHeaders}[crlf]' : ''}'
+              '[crlf]';
+        }
+        break;
+      case 'request':
+        connectHost = s.rtHost.isNotEmpty ? s.rtHost : s.serverIp;
+        connectPort = _port(s.rtPort, 80);
+        tls = connectPort == 443;
+        payloadHost = connectHost;
+        payload = s.rtPayload.isNotEmpty ? s.rtPayload : s.payload;
+        break;
+      default:
+        return null; // ssh_proxy, slowdns, udp, hysteria : à venir
+    }
+
+    if (tls && sni.isEmpty) sni = connectHost;
+
+    return {
+      'engine': 'ssh',
+      'ssh': {
+        'connectHost': connectHost,
+        'connectPort': connectPort,
+        'tls': tls,
+        'sni': tls ? sni : '',
+        'payload': payload,
+        'host': payloadHost,
+        'port': _port(s.serverPort, 22),
+        'user': s.serverUser.trim(),
+        'pass': s.serverPass.trim(),
+      },
+    };
+  }
+
+  Future<void> disconnect() async {
+    if (_status == VpnTunnelStatus.disconnected) return;
+    _status = VpnTunnelStatus.disconnecting;
+    notifyListeners();
+
+    _statsTimer?.cancel();
+
+    try {
+      await _nativeChannel.invokeMethod<void>('stopVpn');
+    } catch (_) {}
+
+    await syncNow();
+
+    if (_session != null) {
+      _status = VpnTunnelStatus.disconnected;
+      _stats = const VpnLiveStats();
+      _errorMessage = null;
+      notifyListeners();
+    }
+  }
+
+  Future<void> simulateTunnelDrop() async {
+    _statsTimer?.cancel();
+
+    try {
+      await _nativeChannel.invokeMethod<void>('stopVpn');
+    } catch (_) {}
+
+    if (_killSwitchEnabled) {
+      _status = VpnTunnelStatus.killSwitchTriggered;
+      _errorMessage =
+          'Coupure détectée : Kill Switch activé, trafic bloqué pour éviter toute fuite IP.';
+    } else {
+      _status = VpnTunnelStatus.error;
+      _errorMessage = 'Tunnel VPN interrompu de manière inattendue.';
+    }
+    _stats = const VpnLiveStats();
+    notifyListeners();
+  }
+
+  Future<void> _handleForcedTermination(String reason) async {
+    _statsTimer?.cancel();
+    try {
+      await _nativeChannel.invokeMethod<void>('stopVpn');
+    } catch (_) {}
+
+    _status = _killSwitchEnabled
+        ? VpnTunnelStatus.killSwitchTriggered
+        : VpnTunnelStatus.disconnected;
+    _errorMessage = reason;
+    _stats = const VpnLiveStats();
+    notifyListeners();
+  }
+
+  void resetKillSwitch() {
+    if (_status == VpnTunnelStatus.killSwitchTriggered ||
+        _status == VpnTunnelStatus.error) {
+      _status = VpnTunnelStatus.disconnected;
+      _errorMessage = null;
+      notifyListeners();
+    }
   }
 
   @override
-  Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: widget.vpnEngine,
-      builder: (context, _) {
-        final session = widget.vpnEngine.session;
-        if (session == null) return const SizedBox.shrink();
-
-        final labels = <String>['Tous'];
-        for (final s in session.servers) {
-          if (!labels.contains(s.typeLabel)) labels.add(s.typeLabel);
-        }
-        if (!labels.contains(_filter)) _filter = 'Tous';
-        final shown = _filter == 'Tous' ? session.servers : session.servers.where((s) => s.typeLabel == _filter).toList();
-
-        return Scaffold(
-          backgroundColor: Kv.bg,
-          extendBody: true,
-          bottomNavigationBar: KvBottomNav(
-            serversActive: true,
-            onServers: () {},
-            onCenter: _openConnection,
-            onProfile: _openProfile,
-          ),
-          body: Container(
-            decoration: Kv.pageBackground(centerY: -1.0, radius: 1.3),
-            child: SafeArea(
-              bottom: false,
-              child: RefreshIndicator(
-                onRefresh: _refresh,
-                color: Kv.gold,
-                backgroundColor: const Color(0xFF1E1913),
-                child: ListView(
-                  physics: const AlwaysScrollableScrollPhysics(),
-                  padding: const EdgeInsets.fromLTRB(20, 20, 20, 140),
-                  children: [
-                    _header(),
-                    if (widget.vpnEngine.accessMessage != null) ...[
-                      const SizedBox(height: 14),
-                      Container(
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: const Color(0x2EE5484D),
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(color: const Color(0x66E5484D)),
-                        ),
-                        child: Row(
-                          children: [
-                            const Icon(Icons.block_rounded, color: Kv.red, size: 20),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Text(widget.vpnEngine.accessMessage!, style: Kv.t(13, color: const Color(0xFFFFB3B5))),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                    const SizedBox(height: 18),
-                    _accountCard(session),
-                    const SizedBox(height: 22),
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        Expanded(child: Text('Serveurs disponibles', style: Kv.g(18, FontWeight.w600))),
-                        Text('Tirez pour actualiser', style: Kv.t(12, color: Kv.muted)),
-                      ],
-                    ),
-                    if (labels.length > 2) ...[
-                      const SizedBox(height: 12),
-                      _filters(labels),
-                    ],
-                    const SizedBox(height: 12),
-                    if (session.servers.isEmpty)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 30),
-                        child: Text(
-                          'Aucun serveur pour ce code.\nContactez votre revendeur.',
-                          textAlign: TextAlign.center,
-                          style: Kv.t(13, color: Kv.muted),
-                        ),
-                      )
-                    else
-                      for (final s in shown) _serverCard(session, s),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        );
-      },
-    );
+  void dispose() {
+    _statsTimer?.cancel();
+    _pollTimer?.cancel();
+    super.dispose();
   }
 }
