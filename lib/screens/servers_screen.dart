@@ -96,6 +96,10 @@ class _ServersScreenState extends State<ServersScreen> {
       badge = suspended ? 'Suspendu' : 'Expiré';
       badgeColor = Kv.red;
       badgeBg = const Color(0x2EE5484D);
+    } else if (session.code.isFree) {
+      badge = 'Gratuit';
+      badgeColor = Kv.green;
+      badgeBg = const Color(0x241FBF7A);
     } else if (session.code.isTest) {
       badge = 'Essai gratuit';
       badgeColor = Kv.goldText;
@@ -180,11 +184,33 @@ class _ServersScreenState extends State<ServersScreen> {
           const SizedBox(height: 14),
           Row(
             children: [
-              tile(session.code.isTest ? 'Fin de l\'essai' : 'Expiration appareil', expText, session.device.isExpired ? Kv.red : Kv.goldLight),
-              const SizedBox(width: 8),
-              tile('Données utilisées', Kv.go(session.device.dataUsedGb), Kv.text),
+              if (session.code.isFree) ...[
+                tile('Renouvellement',
+                    session.code.freeResetsAt == null ? 'Chaque jour' : DateFormat('dd/MM HH:mm').format(session.code.freeResetsAt!.toLocal()),
+                    Kv.goldLight),
+                const SizedBox(width: 8),
+                tile('Utilisé aujourd\'hui', '${Kv.go(session.device.dataUsedGb)} / ${Kv.go(session.code.freeDailyMb / 1024)}',
+                    session.device.dataUsedGb * 1024 >= session.code.freeDailyMb ? Kv.red : Kv.text),
+              ] else ...[
+                tile(session.code.isTest ? 'Fin de l\'essai' : 'Expiration appareil', expText, session.device.isExpired ? Kv.red : Kv.goldLight),
+                const SizedBox(width: 8),
+                tile('Données utilisées', Kv.go(session.device.dataUsedGb), Kv.text),
+              ],
             ],
           ),
+          if (session.code.isFree && session.code.freeMessage != null) ...[
+            const SizedBox(height: 8),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+              decoration: BoxDecoration(
+                color: const Color(0x14E2B04F),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: Kv.border),
+              ),
+              child: Text(session.code.freeMessage!, style: Kv.t(12, w: FontWeight.w500, color: Kv.goldText)),
+            ),
+          ],
           const SizedBox(height: 8),
           Container(
             padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
