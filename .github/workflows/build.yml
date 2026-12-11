@@ -25,6 +25,15 @@ jobs:
         with:
           channel: stable
           cache: true
+      # Garde les telechargements Gradle d'un build a l'autre (moins de 429 "Too Many Requests")
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('pubspec.yaml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
       - name: Generer android/ si absent
         run: |
           if [ ! -d android ]; then
@@ -211,7 +220,12 @@ jobs:
           PY
       - name: Build APK (un APK par type de processeur, plus leger)
         run: |
-          flutter build apk --${{ inputs.build_mode || 'release' }} --split-per-abi --target-platform android-arm,android-arm64
+          # Si Maven/Gradle refuse temporairement (erreur 429), on attend et on reessaie (3 essais)
+          for i in 1 2 3; do
+            if flutter build apk --${{ inputs.build_mode || 'release' }} --split-per-abi --target-platform android-arm,android-arm64; then break; fi
+            if [ "$i" = 3 ]; then exit 1; fi
+            echo "Echec du build (essai $i) : nouvel essai dans $((i*90)) s"; sleep $((i*90))
+          done
           ls -lh build/app/outputs/flutter-apk/
       - name: Envoyer l'APK 64 bits (la plupart des telephones)
         uses: actions/upload-artifact@v4
