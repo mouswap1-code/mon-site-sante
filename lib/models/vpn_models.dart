@@ -161,6 +161,12 @@ class ActivationCode {
   /// Code test partagé (essai gratuit).
   final bool isTest;
 
+  /// Forfait gratuit quotidien (sans code).
+  final bool isFree;
+  final double freeDailyMb;
+  final DateTime? freeResetsAt;
+  final String? freeMessage;
+
   const ActivationCode({
     required this.id,
     required this.code,
@@ -171,7 +177,28 @@ class ActivationCode {
     this.deviceActivatedId,
     this.expiresAt,
     this.isTest = false,
+    this.isFree = false,
+    this.freeDailyMb = 0,
+    this.freeResetsAt,
+    this.freeMessage,
   });
+
+  /// Copie avec une nouvelle heure de renouvellement (forfait gratuit).
+  ActivationCode withFreeResetsAt(DateTime at) => ActivationCode(
+        id: id,
+        code: code,
+        nom: nom,
+        configs: configs,
+        actif: actif,
+        isUsed: isUsed,
+        deviceActivatedId: deviceActivatedId,
+        expiresAt: expiresAt,
+        isTest: isTest,
+        isFree: isFree,
+        freeDailyMb: freeDailyMb,
+        freeResetsAt: at,
+        freeMessage: freeMessage,
+      );
 
   factory ActivationCode.fromJson(Map<String, dynamic> json) {
     final rawConfigs = json['configs'];
@@ -200,6 +227,14 @@ class ActivationCode {
           ? DateTime.tryParse(json['expires_at'].toString())
           : null,
       isTest: json['is_test'] == true,
+      isFree: json['is_free'] == true,
+      freeDailyMb: double.tryParse((json['free_daily_mb'] ?? '0').toString()) ?? 0,
+      freeResetsAt: json['free_resets_at'] != null
+          ? DateTime.tryParse(json['free_resets_at'].toString())
+          : null,
+      freeMessage: (json['free_message'] == null || json['free_message'].toString().trim().isEmpty)
+          ? null
+          : json['free_message'].toString(),
     );
   }
 
@@ -213,6 +248,10 @@ class ActivationCode {
         'device_activated_id': deviceActivatedId,
         'expires_at': expiresAt?.toIso8601String(),
         'is_test': isTest,
+        'is_free': isFree,
+        'free_daily_mb': freeDailyMb,
+        'free_resets_at': freeResetsAt?.toIso8601String(),
+        'free_message': freeMessage,
       };
 
   ServerConfigQuota? quotaForServer(String serverId) {
@@ -598,6 +637,15 @@ class ClientSession {
   /// Quota, consommation et validité d'un serveur pour cet appareil.
   ServerQuotaState quotaState(String serverId) {
     final cfg = code.quotaForServer(serverId);
+    if (code.isFree) {
+      // Forfait gratuit : un seul compteur du jour, partagé par les serveurs gratuits.
+      return ServerQuotaState(
+        usedGo: device.dataUsedGb,
+        quotaGo: code.freeDailyMb > 0 ? code.freeDailyMb / 1024 : (cfg?.quotaGo ?? 0),
+        freeResetsAt: code.freeResetsAt,
+        isFree: true,
+      );
+    }
     return ServerQuotaState(
       usedGo: device.usedOn(serverId),
       quotaGo: cfg?.quotaGo ?? 0,
@@ -610,11 +658,15 @@ class ServerQuotaState {
   final double usedGo;
   final double quotaGo; // 0 = illimité
   final DateTime? expiresAt;
+  final bool isFree;
+  final DateTime? freeResetsAt;
 
   const ServerQuotaState({
     required this.usedGo,
     required this.quotaGo,
     this.expiresAt,
+    this.isFree = false,
+    this.freeResetsAt,
   });
 
   bool get unlimited => quotaGo <= 0;
@@ -630,6 +682,7 @@ class ServerQuotaState {
   /// Raison du blocage, ou null si le serveur est utilisable.
   String? get blockReason {
     if (isExpired) return 'L\'accès à ce serveur a expiré.';
+    if (isExhausted && isFree) return freeExhaustedMessage(quotaGo * 1024, freeResetsAt);
     if (isExhausted) {
       return 'Quota épuisé pour ce serveur (${quotaGo.toStringAsFixed(quotaGo % 1 == 0 ? 0 : 1)} Go).';
     }
@@ -685,6 +738,8 @@ enum SyncStatus {
   expired,
   quota,
   deviceExpired,
+  freeOff,
+  freeFull,
   trialOver,
   trialFull,
   trialUsed,
@@ -712,6 +767,10 @@ SyncStatus syncStatusFromString(String raw) {
       return SyncStatus.quota;
     case 'device_expired':
       return SyncStatus.deviceExpired;
+    case 'free_off':
+      return SyncStatus.freeOff;
+    case 'free_full':
+      return SyncStatus.freeFull;
     case 'trial_over':
       return SyncStatus.trialOver;
     case 'trial_full':
@@ -738,7 +797,9 @@ class SyncResult {
 
   /// L'accès a été retiré : l'appli doit revenir à l'écran d'activation.
   bool get isRevoked =>
-      status == SyncStatus.deleted || status == SyncStatus.unbound;
+      status == SyncStatus.deleted ||
+      status == SyncStatus.unbound ||
+      status == SyncStatus.freeOff;
 
   String get message {
     switch (status) {
@@ -755,7 +816,14 @@ class SyncResult {
       case SyncStatus.expired:
         return 'Votre abonnement est expiré.';
       case SyncStatus.quota:
-        return 'Quota de données épuisé.';
+        final c = session?.code;
+        return (c != null && c.isFree)
+            ? freeExhaustedMessage(c.freeDailyMb, c.freeResetsAt)
+            : 'Quota de données épuisé.';
+      case SyncStatus.freeOff:
+        return 'Le forfait gratuit est momentanément indisponible. Entrez un code d\'activation.';
+      case SyncStatus.freeFull:
+        return 'Trop de connexions gratuites aujourd\'hui. Réessayez demain ou prenez un abonnement.';
       case SyncStatus.deviceExpired:
         return 'L\'abonnement de cet appareil a expiré.';
       case SyncStatus.trialOver:
@@ -774,4 +842,24 @@ class SyncResult {
         return 'Réponse inattendue du serveur.';
     }
   }
+}
+
+/// « Vos 150 Mo gratuits du jour sont épuisés. Renouvellement demain à 00:00. »
+String freeExhaustedMessage(double dailyMb, DateTime? resetsAt) {
+  final mb = dailyMb % 1 == 0 ? dailyMb.toStringAsFixed(0) : dailyMb.toStringAsFixed(1);
+  return 'Vos $mb Mo gratuits du jour sont épuisés. ${freeRenewText(resetsAt)}';
+}
+
+/// « Renouvellement demain à 00:00. » (heure du téléphone)
+String freeRenewText(DateTime? resetsAt) {
+  if (resetsAt == null) return 'Renouvellement demain.';
+  final r = resetsAt.toLocal();
+  final now = DateTime.now();
+  final hh = '${r.hour.toString().padLeft(2, '0')}:${r.minute.toString().padLeft(2, '0')}';
+  final sameDay = r.year == now.year && r.month == now.month && r.day == now.day;
+  final tomorrow = now.add(const Duration(days: 1));
+  final isTomorrow = r.year == tomorrow.year && r.month == tomorrow.month && r.day == tomorrow.day;
+  if (sameDay) return 'Renouvellement aujourd\'hui à $hh.';
+  if (isTomorrow) return 'Renouvellement demain à $hh.';
+  return 'Renouvellement le ${r.day.toString().padLeft(2, '0')}/${r.month.toString().padLeft(2, '0')} à $hh.';
 }
