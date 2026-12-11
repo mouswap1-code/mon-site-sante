@@ -305,7 +305,9 @@ class ConnectionScreen extends StatelessWidget {
   // ---------- Forfait du serveur ----------
   Widget _quotaCard(ServerQuotaState q) {
     final exp = q.expiresAt;
-    final expText = exp == null ? 'Sans limite' : 'Exp. ${DateFormat('dd/MM/yyyy').format(exp.toLocal())}';
+    final expText = q.isFree
+        ? (q.freeResetsAt == null ? 'Renouvelé chaque jour' : 'Renouv. ${DateFormat('HH:mm').format(q.freeResetsAt!.toLocal())}')
+        : (exp == null ? 'Sans limite' : 'Exp. ${DateFormat('dd/MM/yyyy').format(exp.toLocal())}');
 
     return Container(
       padding: const EdgeInsets.all(16),
@@ -339,7 +341,9 @@ class ConnectionScreen extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  q.unlimited ? 'FORFAIT ILLIMITÉ' : 'FORFAIT ${Kv.go(q.quotaGo).toUpperCase()}',
+                  q.isFree
+                      ? 'GRATUIT · ${Kv.go(q.quotaGo).toUpperCase()} / JOUR'
+                      : (q.unlimited ? 'FORFAIT ILLIMITÉ' : 'FORFAIT ${Kv.go(q.quotaGo).toUpperCase()}'),
                   style: Kv.t(11, w: FontWeight.w600, color: Kv.muted, ls: 1.2),
                 ),
                 const SizedBox(height: 4),
@@ -350,7 +354,7 @@ class ConnectionScreen extends StatelessWidget {
                     children: [TextSpan(text: ' utilisés', style: Kv.t(13, w: FontWeight.w500, color: Kv.muted))],
                   ))
                 else if (q.isExhausted)
-                  Text('Quota épuisé', style: Kv.g(22, FontWeight.w700, color: Kv.red))
+                  Text(q.isFree ? 'Épuisé pour aujourd\'hui' : 'Quota épuisé', style: Kv.g(q.isFree ? 18 : 22, FontWeight.w700, color: Kv.red))
                 else
                   Text.rich(TextSpan(
                     text: Kv.go(q.remainingGo),
