@@ -57,6 +57,7 @@ class _RootScreenState extends State<_RootScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _center.security = _engine.security; // mêmes protections natives partagées
     _engine.addListener(_onEngineChanged);
     _center.addListener(_onCenterChanged);
     _restore();
