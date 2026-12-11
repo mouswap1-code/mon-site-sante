@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/vpn_models.dart';
+import 'trusted_clock.dart';
 
 class SupabaseException implements Exception {
   final String message;
@@ -204,17 +205,22 @@ class SupabaseService {
           'headers': _headers,
           'body': jsonEncode(body),
         }).timeout(const Duration(seconds: 25));
-        resp = _HttpReply((m?['status'] as num?)?.toInt() ?? 0, (m?['body'] as String?) ?? '');
+        resp = _HttpReply((m?['status'] as num?)?.toInt() ?? 0, (m?['body'] as String?) ?? '', m?['date'] as String?);
       } else {
         final r = await _client
             .post(uri, headers: _headers, body: jsonEncode(body))
             .timeout(const Duration(seconds: 15));
-        resp = _HttpReply(r.statusCode, r.body);
+        resp = _HttpReply(r.statusCode, r.body, r.headers['date']);
       }
     } catch (_) {
       throw const SupabaseException(
         'Impossible de joindre le serveur. Vérifiez votre connexion internet.',
       );
+    }
+
+    // Heure du serveur : sert d'horloge fiable pour le forfait gratuit.
+    if (resp.statusCode > 0 && resp.statusCode < 500) {
+      await TrustedClock.instance.recordServerDate(resp.date);
     }
 
     if (resp.statusCode == 404) {
@@ -664,7 +670,8 @@ class SupabaseService {
 class _HttpReply {
   final int statusCode;
   final String body;
-  const _HttpReply(this.statusCode, this.body);
+  final String? date; // heure du serveur (en-tête HTTP « Date »)
+  const _HttpReply(this.statusCode, this.body, [this.date]);
 }
 
 /// Offre du forfait gratuit quotidien.
