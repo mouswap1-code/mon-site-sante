@@ -49,6 +49,52 @@ class MainActivity : FlutterActivity() {
                     }
                     "getStats" -> result.success(VpnState.snapshot())
                     "lastCrash" -> result.success(CrashReporter.takeReport())
+                    "appVersion" -> {
+                        // Numéro de version (le numéro du build GitHub) et nom (1.0.0)
+                        try {
+                            val pi = packageManager.getPackageInfo(packageName, 0)
+                            val code = if (android.os.Build.VERSION.SDK_INT >= 28) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
+                            result.success(mapOf("code" to code, "name" to (pi.versionName ?: "")))
+                        } catch (e: Exception) {
+                            result.success(mapOf("code" to 0L, "name" to ""))
+                        }
+                    }
+                    "notify" -> {
+                        // Notification Android pour un message envoyé depuis le panel
+                        try {
+                            val title = call.argument<String>("title") ?: "KAMER VPN"
+                            val body = call.argument<String>("body") ?: ""
+                            val nid = (call.argument<Number>("id")?.toInt() ?: 1) + 5000
+                            if (android.os.Build.VERSION.SDK_INT >= 33 &&
+                                checkSelfPermission("android.permission.POST_NOTIFICATIONS") !=
+                                android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                                requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 7003)
+                            }
+                            val nm = getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+                            val channelId = "kamer_news"
+                            if (android.os.Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(channelId) == null) {
+                                nm.createNotificationChannel(android.app.NotificationChannel(
+                                    channelId, "Annonces KAMER VPN", android.app.NotificationManager.IMPORTANCE_HIGH))
+                            }
+                            val open = packageManager.getLaunchIntentForPackage(packageName) ?: Intent(this, javaClass)
+                            val pi = android.app.PendingIntent.getActivity(
+                                this, nid, open,
+                                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE)
+                            val b = if (android.os.Build.VERSION.SDK_INT >= 26)
+                                android.app.Notification.Builder(this, channelId)
+                            else @Suppress("DEPRECATION") android.app.Notification.Builder(this)
+                            b.setSmallIcon(applicationInfo.icon)
+                                .setContentTitle(title)
+                                .setContentText(body)
+                                .setStyle(android.app.Notification.BigTextStyle().bigText(body))
+                                .setAutoCancel(true)
+                                .setContentIntent(pi)
+                            nm.notify(nid, b.build())
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    }
                     "hardwareId" -> {
                         // Identifiant Android stable (ne change pas à la réinstallation)
                         val id = try {
