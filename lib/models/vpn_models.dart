@@ -164,6 +164,7 @@ class ActivationCode {
   /// Forfait gratuit quotidien (sans code).
   final bool isFree;
   final double freeDailyMb;
+  final double freeUsedMb; // conso gratuite du jour (clients avec code)
   final DateTime? freeResetsAt;
   final String? freeMessage;
 
@@ -179,12 +180,13 @@ class ActivationCode {
     this.isTest = false,
     this.isFree = false,
     this.freeDailyMb = 0,
+    this.freeUsedMb = 0,
     this.freeResetsAt,
     this.freeMessage,
   });
 
   /// Copie avec une nouvelle heure de renouvellement (forfait gratuit).
-  ActivationCode withFreeResetsAt(DateTime at) => ActivationCode(
+  ActivationCode withFreeResetsAt(DateTime at, {double? usedMb}) => ActivationCode(
         id: id,
         code: code,
         nom: nom,
@@ -196,6 +198,7 @@ class ActivationCode {
         isTest: isTest,
         isFree: isFree,
         freeDailyMb: freeDailyMb,
+        freeUsedMb: usedMb ?? freeUsedMb,
         freeResetsAt: at,
         freeMessage: freeMessage,
       );
@@ -229,6 +232,7 @@ class ActivationCode {
       isTest: json['is_test'] == true,
       isFree: json['is_free'] == true,
       freeDailyMb: double.tryParse((json['free_daily_mb'] ?? '0').toString()) ?? 0,
+      freeUsedMb: double.tryParse((json['free_used_mb'] ?? '0').toString()) ?? 0,
       freeResetsAt: json['free_resets_at'] != null
           ? DateTime.tryParse(json['free_resets_at'].toString())
           : null,
@@ -250,6 +254,7 @@ class ActivationCode {
         'is_test': isTest,
         'is_free': isFree,
         'free_daily_mb': freeDailyMb,
+        'free_used_mb': freeUsedMb,
         'free_resets_at': freeResetsAt?.toIso8601String(),
         'free_message': freeMessage,
       };
@@ -290,11 +295,15 @@ class VpnServer {
   final String type;
   final Map<String, dynamic> data;
 
+  /// Serveur du forfait gratuit quotidien, offert en plus de l'abonnement.
+  final bool isFreeServer;
+
   const VpnServer({
     required this.id,
     required this.nom,
     required this.type,
     required this.data,
+    this.isFreeServer = false,
   });
 
   factory VpnServer.fromJson(Map<String, dynamic> json) {
@@ -318,6 +327,7 @@ class VpnServer {
       nom: (json['nom'] ?? parsedData['MyServer'] ?? 'Serveur VPN').toString(),
       type: (json['type'] ?? 'SSH').toString(),
       data: parsedData,
+      isFreeServer: json['is_free_server'] == true,
     );
   }
 
@@ -326,6 +336,7 @@ class VpnServer {
         'nom': nom,
         'type': type,
         'data': data,
+        'is_free_server': isFreeServer,
       };
 
   String _str(String key, [String fallback = '']) {
@@ -635,8 +646,29 @@ class ClientSession {
   }
 
   /// Quota, consommation et validité d'un serveur pour cet appareil.
+  /// Serveur gratuit offert EN PLUS de l'abonnement (client avec code).
+  bool isFreeExtra(String serverId) =>
+      !code.isFree && servers.any((s) => s.id == serverId && s.isFreeServer);
+
+  /// Conso gratuite du jour : panel + conso locale pas encore envoyée.
+  double get freeExtraUsedGo {
+    var local = 0.0;
+    for (final s in servers) {
+      if (s.isFreeServer) local += device.usedOn(s.id);
+    }
+    return code.freeUsedMb / 1024 + local;
+  }
+
   ServerQuotaState quotaState(String serverId) {
     final cfg = code.quotaForServer(serverId);
+    if (isFreeExtra(serverId)) {
+      return ServerQuotaState(
+        usedGo: freeExtraUsedGo,
+        quotaGo: code.freeDailyMb > 0 ? code.freeDailyMb / 1024 : 0.0001,
+        freeResetsAt: code.freeResetsAt,
+        isFree: true,
+      );
+    }
     if (code.isFree) {
       // Forfait gratuit : un seul compteur du jour, partagé par les serveurs gratuits.
       return ServerQuotaState(
