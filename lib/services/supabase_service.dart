@@ -94,6 +94,7 @@ class SupabaseService {
 
   String? _deviceModel;
   String? _hwId;
+  bool _freeExtrasUnsupported = false;
 
   /// Identifiant matériel stable du téléphone (survit à une réinstallation).
   /// Sert uniquement à la règle « un seul essai par téléphone ».
@@ -428,6 +429,11 @@ class SupabaseService {
     }
 
     await saveSession(session);
+    // Récupère aussi les serveurs gratuits offerts en plus (si activés).
+    try {
+      final r = await syncSession(session);
+      if (r.isOk && r.session != null && r.session!.servers.isNotEmpty) return r.session!;
+    } catch (_) {}
     return session;
   }
 
@@ -455,14 +461,39 @@ class SupabaseService {
       return r;
     }
 
-    final result = _parseResult(
-      await _rpc('app_sync', {
-        'p_code': current.code.code,
+    // Conso sur un serveur GRATUIT offert en plus de l'abonnement :
+    // elle va au compteur gratuit du jour, pas sur l'abonnement.
+    var subDelta = deltaGb;
+    if (serverId != null && deltaGb > 0 && current.isFreeExtra(serverId)) {
+      await _rpc('app_free', {
         'p_device_id': current.device.deviceId,
-        'p_delta_gb': double.parse(deltaGb.toStringAsFixed(6)),
-        'p_server_id': serverId,
-      }),
-    );
+        'p_hw_id': await _hardwareId(),
+        'p_device_name': await _deviceDisplayName(),
+        'p_delta_mb': double.parse((deltaGb * 1024).toStringAsFixed(4)),
+      });
+      subDelta = 0;
+    }
+
+    final body = <String, dynamic>{
+      'p_code': current.code.code,
+      'p_device_id': current.device.deviceId,
+      'p_delta_gb': double.parse(subDelta.toStringAsFixed(6)),
+      'p_server_id': serverId,
+    };
+    Map<String, dynamic> reply;
+    if (_freeExtrasUnsupported) {
+      reply = await _rpc('app_sync', body);
+    } else {
+      try {
+        reply = await _rpc('app_sync', {...body, 'p_free': true});
+      } on SupabaseException catch (e) {
+        // Partie 9 pas encore exécutée dans Supabase : ancien format.
+        if (!e.message.startsWith('Fonction Supabase introuvable')) rethrow;
+        _freeExtrasUnsupported = true;
+        reply = await _rpc('app_sync', body);
+      }
+    }
+    final result = _parseResult(reply);
 
     final session = result.session;
     if (session != null) {
