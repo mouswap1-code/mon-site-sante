@@ -81,8 +81,10 @@ class SshTunnel(private val c: JSONObject) {
         s.setConfig("cipher.c2s", ciphers)
         s.setConfig("compression.s2c", "none")
         s.setConfig("compression.c2s", "none")
-        s.serverAliveInterval = 10000
-        s.serverAliveCountMax = 3
+        // Maintien de la connexion : un message toutes les 15 s ; la connexion n'est
+        // déclarée perdue qu'après 2 minutes sans réponse (réseau mobile instable).
+        s.serverAliveInterval = 15000
+        s.serverAliveCountMax = 8
         val t0 = System.currentTimeMillis()
         s.connect(15000)
         connectMs = (System.currentTimeMillis() - t0).toInt().coerceIn(1, 9999)
