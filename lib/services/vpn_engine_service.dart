@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/vpn_models.dart';
 import 'supabase_service.dart';
+import 'trusted_clock.dart';
 
 class VpnEngineService extends ChangeNotifier {
   static const MethodChannel _nativeChannel = MethodChannel(
@@ -42,6 +43,15 @@ class VpnEngineService extends ChangeNotifier {
 
   Timer? _statsTimer;
   Timer? _pollTimer;
+
+  // ---- Forfait gratuit : compteur du jour qui ne peut JAMAIS baisser ----
+  // (gardé sur le téléphone, indépendant de la session sauvegardée)
+  static const String _prefMeter = 'kamer_free_meter';
+  String? _meterDay; // heure de renouvellement (UTC) du jour compté
+  double _meterMb = 0;
+  bool _probeAllowed = false; // heure inconnue : une connexion de vérification est permise
+  bool _probing = false; // connexion de vérification en cours
+  int? _probeBlockedUntil; // chronomètre Android (ms)
 
   VpnEngineService(this._supabaseService) {
     // Quand le VPN est actif, les requêtes vers le panel passent par le tunnel.
@@ -138,6 +148,84 @@ class VpnEngineService extends ChangeNotifier {
     return s.copyWith(device: s.device.copyWith(dataUsedGb: total, serverUsage: usage));
   }
 
+  /// À appeler au démarrage : horloge fiable + compteur gratuit du jour.
+  Future<void> loadFreeMeter() async {
+    await TrustedClock.instance.init();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_prefMeter);
+      if (raw != null) {
+        final m = jsonDecode(raw) as Map;
+        _meterDay = m['day'] as String?;
+        _meterMb = double.tryParse('${m['mb']}') ?? 0;
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveMeter() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefMeter, jsonEncode({'day': _meterDay, 'mb': _meterMb}));
+    } catch (_) {}
+  }
+
+  bool _hasFree(ClientSession s) => s.code.isFree || s.servers.any((x) => x.isFreeServer);
+  bool _isFreeSid(ClientSession s, String sid) => s.code.isFree || s.isFreeExtra(sid);
+  double _freeUsedMb(ClientSession s) =>
+      s.code.isFree ? s.device.dataUsedGb * 1024 : s.freeExtraUsedGo * 1024;
+
+  ClientSession _withFreeUsed(ClientSession s, DateTime at, double usedMb) {
+    if (s.code.isFree) {
+      return s.copyWith(
+        code: s.code.withFreeResetsAt(at),
+        device: s.device.copyWith(dataUsedGb: usedMb / 1024),
+      );
+    }
+    // conso gratuite locale pas encore envoyée (comptée sur les serveurs « free-… »)
+    final localMb = (s.freeExtraUsedGo - s.code.freeUsedMb / 1024) * 1024;
+    final base = usedMb - localMb;
+    return s.copyWith(code: s.code.withFreeResetsAt(at, usedMb: base < 0 ? 0 : base));
+  }
+
+  /// Le compteur gratuit du jour ne redescend jamais : fermer/rouvrir l'appli,
+  /// réactiver le gratuit ou recharger une vieille session ne le remet pas à 0.
+  /// Seul un vrai nouveau jour (heure fiable ou panel) le remet à zéro.
+  ClientSession _applyMeter(ClientSession s) {
+    final at = s.code.freeResetsAt;
+    if (!_hasFree(s) || at == null) return s;
+    final day = at.toUtc().toIso8601String();
+    final used = _freeUsedMb(s);
+    if (_meterDay != day) {
+      final meterAt = _meterDay == null ? null : DateTime.tryParse(_meterDay!);
+      if (meterAt != null && meterAt.isAfter(at)) {
+        // session plus ancienne que le compteur : on garde le jour du compteur
+        return _withFreeUsed(s, meterAt, _meterMb);
+      }
+      _meterDay = day;
+      _meterMb = used;
+      _saveMeter();
+      return s;
+    }
+    if (used >= _meterMb) {
+      if (used > _meterMb + 0.01) {
+        _meterMb = used;
+        _saveMeter();
+      }
+      return s;
+    }
+    return _withFreeUsed(s, at, _meterMb);
+  }
+
+  /// Limite du tunnel en cours mise à jour avec le chiffre confirmé par le panel.
+  Future<void> _pushRemaining(ServerQuotaState q) async {
+    if (!q.isFree) return;
+    try {
+      await _nativeChannel.invokeMethod<bool>('setRemaining', {
+        'remaining': (q.remainingGo * 1024 * 1024 * 1024).round(),
+      });
+    } catch (_) {}
+  }
+
   Future<void> _savePending() async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -162,7 +250,7 @@ class VpnEngineService extends ChangeNotifier {
         final d = double.tryParse(v.toString()) ?? 0;
         if (d > 0) _pendingGb[k.toString()] = (_pendingGb[k.toString()] ?? 0) + d;
       });
-      _session = _withPending(s);
+      _session = _applyMeter(_withPending(s));
       notifyListeners();
     } catch (_) {}
   }
@@ -205,7 +293,7 @@ class VpnEngineService extends ChangeNotifier {
       _activeServerId = null;
       _savePending();
     }
-    _session = newSession;
+    _session = newSession == null ? null : _applyMeter(newSession);
     if (firstLoad) _loadPending();
     if (newSession != null && newSession.servers.isNotEmpty) {
       if (_selectedServer == null ||
@@ -500,7 +588,7 @@ class VpnEngineService extends ChangeNotifier {
     final previousId = _selectedServer?.id;
     final fresh = result.session;
     if (fresh != null) {
-      _session = _withPending(fresh);
+      _session = _applyMeter(_withPending(fresh));
       if (fresh.servers.isNotEmpty) {
         _selectedServer = fresh.servers.firstWhere(
           (s) => s.id == previousId,
@@ -511,6 +599,21 @@ class VpnEngineService extends ChangeNotifier {
         _selectedServer = null;
         _generatedConfig = '';
       }
+    }
+
+    // Serveur GRATUIT en cours : le panel a le dernier mot sur les Mo du jour.
+    final act = _activeServerId;
+    if (_status == VpnTunnelStatus.connected && act != null && _session != null &&
+        _isFreeSid(_session!, act) && result.status != SyncStatus.blocked) {
+      final q = _session!.quotaState(act);
+      if (!q.available) {
+        if (_probing) _probeBlockedUntil = (TrustedClock.instance.elapsedNow ?? 0) + 10 * 60 * 1000;
+        _probing = false;
+        await _handleForcedTermination(_quotaCutMessage(q));
+        return;
+      }
+      _probing = false;
+      unawaited(_pushRemaining(q));
     }
 
     if (result.isOk) {
@@ -583,53 +686,53 @@ class VpnEngineService extends ChangeNotifier {
       ? (q.blockReason ?? 'Forfait gratuit du jour épuisé.')
       : '${q.blockReason} Tunnel fermé. Choisissez un autre serveur.';
 
-  /// Forfait gratuit : à l'heure du renouvellement, le compteur du jour repart
-  /// à zéro dans l'appli, même sans internet (le panel fait de même de son côté).
+  /// Forfait gratuit : au renouvellement, le compteur du jour repart à zéro.
+  /// L'heure utilisée est l'heure FIABLE (serveur + chronomètre Android), pas
+  /// l'heure du téléphone : changer la date dans les réglages ne sert à rien.
   bool _rollFreeDay() {
     final s = _session;
-    if (s == null) return false;
-    if (!s.code.isFree) return _rollFreeExtras(s);
+    if (s == null || !_hasFree(s)) return false;
     final at = s.code.freeResetsAt;
-    final now = DateTime.now();
-    if (at == null || now.isBefore(at)) return false;
+    if (at == null) return false;
+    final now = TrustedClock.instance.now();
+    if (now == null) {
+      // Heure inconnue (téléphone redémarré) : on ne remet rien à zéro ici,
+      // mais une connexion de vérification est permise ; le panel tranchera.
+      _probeAllowed = DateTime.now().isAfter(at);
+      return false;
+    }
+    _probeAllowed = false;
+    if (now.isBefore(at)) return false;
     var next = at;
     while (!now.isBefore(next)) {
       next = next.add(const Duration(days: 1));
     }
-    _pendingGb.clear(); // la conso d'hier ne compte pas pour aujourd'hui
-    _session = s.copyWith(
-      code: s.code.withFreeResetsAt(next),
-      device: s.device.copyWith(dataUsedGb: 0, serverUsage: const {}),
-    );
+    _meterDay = next.toUtc().toIso8601String();
+    _meterMb = 0;
+    _saveMeter();
+    if (s.code.isFree) {
+      _pendingGb.clear(); // la conso d'hier ne compte pas pour aujourd'hui
+      _session = s.copyWith(
+        code: s.code.withFreeResetsAt(next),
+        device: s.device.copyWith(dataUsedGb: 0, serverUsage: const {}),
+      );
+    } else {
+      final usage = Map<String, double>.from(s.device.serverUsage);
+      for (final x in s.servers) {
+        if (x.isFreeServer) {
+          usage.remove(x.id);
+          _pendingGb.remove(x.id);
+        }
+      }
+      _session = s.copyWith(
+        code: s.code.withFreeResetsAt(next, usedMb: 0),
+        device: s.device.copyWith(serverUsage: usage),
+      );
+    }
     if (_syncStatus == SyncStatus.quota) {
       _syncStatus = SyncStatus.ok;
       _accessMessage = null;
     }
-    _savePending();
-    _supabaseService.saveSession(_session!);
-    return true;
-  }
-
-  /// Client avec code : remet à zéro le compteur des serveurs gratuits offerts.
-  bool _rollFreeExtras(ClientSession s) {
-    final at = s.code.freeResetsAt;
-    final now = DateTime.now();
-    if (at == null || now.isBefore(at) || !s.servers.any((x) => x.isFreeServer)) return false;
-    var next = at;
-    while (!now.isBefore(next)) {
-      next = next.add(const Duration(days: 1));
-    }
-    final usage = Map<String, double>.from(s.device.serverUsage);
-    for (final x in s.servers) {
-      if (x.isFreeServer) {
-        usage.remove(x.id);
-        _pendingGb.remove(x.id);
-      }
-    }
-    _session = s.copyWith(
-      code: s.code.withFreeResetsAt(next, usedMb: 0),
-      device: s.device.copyWith(serverUsage: usage),
-    );
     _savePending();
     _supabaseService.saveSession(_session!);
     return true;
@@ -707,7 +810,8 @@ class VpnEngineService extends ChangeNotifier {
       final cur = _session;
       if (cur == null) return;
       // Serveur gratuit offert en plus : utilisable même si l'abonnement est expiré.
-      final freeExtra = _selectedServer != null && cur.isFreeExtra(_selectedServer!.id);
+      // (forfait gratuit seul : pas d'abonnement à vérifier non plus ; ses Mo sont contrôlés plus bas)
+      final freeExtra = _selectedServer != null && _isFreeSid(cur, _selectedServer!.id);
       if (!freeExtra && cur.code.isExpired) {
         _status = VpnTunnelStatus.error;
         _errorMessage = 'Votre code a expiré.';
@@ -746,7 +850,12 @@ class VpnEngineService extends ChangeNotifier {
       }
 
       final qs = _session!.quotaState(server.id);
-      if (!qs.available) {
+      // Gratuit épuisé mais heure inconnue (téléphone redémarré) : connexion de
+      // vérification limitée à 3 Mo ; le panel confirme aussitôt s'il y a un nouveau jour.
+      final elapsed = TrustedClock.instance.elapsedNow ?? 0;
+      final probe = !qs.available && qs.isFree && _probeAllowed &&
+          (_probeBlockedUntil == null || elapsed >= _probeBlockedUntil!);
+      if (!qs.available && !probe) {
         _status = VpnTunnelStatus.error;
         _errorMessage = qs.blockReason;
         notifyListeners();
@@ -771,7 +880,9 @@ class VpnEngineService extends ChangeNotifier {
             ...native,
             'serverId': server.id,
             // Garde-fous appliqués par le service même si l'appli est fermée
-            'bytesLimit': qs.unlimited ? 0 : (qs.remainingGo * 1024 * 1024 * 1024).round(),
+            'bytesLimit': probe
+                ? 3 * 1024 * 1024
+                : (qs.unlimited ? 0 : (qs.remainingGo * 1024 * 1024 * 1024).round()),
             'expiresAtMs': freeExtra ? 0 : (_limitDate(_session!, qs)?.millisecondsSinceEpoch ?? 0),
           }),
         });
@@ -797,7 +908,23 @@ class VpnEngineService extends ChangeNotifier {
       _stats = const VpnLiveStats();
       _startTimers();
       notifyListeners();
+      _probing = probe;
       unawaited(syncNow()); // vérification du panel sans bloquer l'affichage
+      if (probe) {
+        // Pas de réponse du panel en 60 s : on coupe la connexion de vérification.
+        Future<void>.delayed(const Duration(seconds: 60), () async {
+          if (_probing && _status == VpnTunnelStatus.connected) {
+            _probing = false;
+            _probeBlockedUntil = (TrustedClock.instance.elapsedNow ?? 0) + 10 * 60 * 1000;
+            await _handleForcedTermination('Vérification du forfait gratuit impossible. Réessayez plus tard.');
+          }
+        });
+      } else if (_session != null && _isFreeSid(_session!, server.id)) {
+        // Gratuit : seconde vérification rapide par le panel.
+        Future<void>.delayed(const Duration(seconds: 8), () {
+          if (_status == VpnTunnelStatus.connected) syncNow();
+        });
+      }
     } catch (e) {
       _status = VpnTunnelStatus.error;
       _errorMessage = e.toString();
@@ -856,17 +983,18 @@ class VpnEngineService extends ChangeNotifier {
             }
             final usage = Map<String, double>.from(currentSession.device.serverUsage);
             usage[sid] = (usage[sid] ?? 0) + addedGb;
-            _session = currentSession.copyWith(
+            _session = _applyMeter(currentSession.copyWith(
               device: currentSession.device.copyWith(
                 dataUsedGb: currentSession.device.dataUsedGb + addedGb,
                 serverUsage: usage,
               ),
-            );
+            ));
           }
 
           // Quota de CE serveur uniquement.
           final q = _session!.quotaState(sid);
-          if (q.isExhausted) {
+          // (connexion de vérification : c'est la réponse du panel qui décide)
+          if (q.isExhausted && !_probing) {
             await _handleForcedTermination(
               _quotaCutMessage(q),
             );
