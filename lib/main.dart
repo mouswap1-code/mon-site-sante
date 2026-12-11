@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'config/app_info.dart';
@@ -6,10 +8,13 @@ import 'screens/connection_screen.dart';
 import 'screens/profile_screen.dart';
 import 'screens/servers_screen.dart';
 import 'models/vpn_models.dart';
+import 'screens/update_screen.dart';
+import 'services/app_center.dart';
 import 'services/supabase_service.dart';
 import 'services/vpn_engine_service.dart';
 import 'theme/kamer_design.dart';
 import 'theme/tchiroma_theme.dart';
+import 'widgets/messages_ui.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -42,6 +47,9 @@ class _RootScreen extends StatefulWidget {
 class _RootScreenState extends State<_RootScreen> with WidgetsBindingObserver {
   late final SupabaseService _supabase = SupabaseService();
   late final VpnEngineService _engine = VpnEngineService(_supabase);
+  late final AppCenter _center = AppCenter(_supabase);
+  Timer? _centerTimer;
+  bool _showingPopup = false;
 
   _Stage _stage = _Stage.loading;
 
@@ -50,7 +58,41 @@ class _RootScreenState extends State<_RootScreen> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _engine.addListener(_onEngineChanged);
+    _center.addListener(_onCenterChanged);
     _restore();
+  }
+
+  /// 'code', 'free' ou null : pour cibler les notifications du panel.
+  String? get _kind {
+    final s = _engine.session;
+    if (s == null) return null;
+    return s.code.isFree ? 'free' : 'code';
+  }
+
+  /// Mise à jour obligatoire, nouvelle version, nouveaux messages.
+  Future<void> _onCenterChanged() async {
+    if (!mounted) return;
+    if (_center.blocked) {
+      if (_engine.isConnected || _engine.isBusy) {
+        await _engine.disconnect();
+      }
+      setState(() {});
+      return;
+    }
+    setState(() {});
+    if (_showingPopup || _stage == _Stage.loading) return;
+    _showingPopup = true;
+    try {
+      if (_center.takeSoftUpdatePrompt() && mounted) {
+        await showSoftUpdateDialog(context, _center);
+      }
+      while (_center.pendingPopups.isNotEmpty && mounted) {
+        final m = _center.pendingPopups.removeAt(0);
+        await showAppMessageDialog(context, _center, m);
+      }
+    } finally {
+      _showingPopup = false;
+    }
   }
 
   Future<void> _restore() async {
@@ -58,6 +100,7 @@ class _RootScreenState extends State<_RootScreen> with WidgetsBindingObserver {
     final results = await Future.wait<dynamic>([
       _supabase.restoreSavedSession(),
       Future<void>.delayed(const Duration(milliseconds: 1500)),
+      _center.init(),
     ]);
     final saved = results[0] as ClientSession?;
     if (!mounted) return;
@@ -69,6 +112,9 @@ class _RootScreenState extends State<_RootScreen> with WidgetsBindingObserver {
     } else {
       setState(() => _stage = _Stage.activation);
     }
+    // Mise à jour obligatoire + notifications : maintenant puis toutes les 15 min.
+    unawaited(_center.refresh(kind: _kind));
+    _centerTimer = Timer.periodic(const Duration(minutes: 15), (_) => _center.refresh(kind: _kind));
   }
 
   /// Quand le panel retire l'accès (code supprimé, réinitialisé...),
@@ -86,6 +132,7 @@ class _RootScreenState extends State<_RootScreen> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _engine.syncNow();
+      _center.refresh(kind: _kind);
     }
   }
 
@@ -93,7 +140,10 @@ class _RootScreenState extends State<_RootScreen> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _engine.removeListener(_onEngineChanged);
+    _center.removeListener(_onCenterChanged);
+    _centerTimer?.cancel();
     _engine.dispose();
+    _center.dispose();
     super.dispose();
   }
 
@@ -117,6 +167,7 @@ class _RootScreenState extends State<_RootScreen> with WidgetsBindingObserver {
           vpnEngine: _engine,
           onSelectServer: () => setState(() => _stage = _Stage.connection),
           onDeactivate: () => setState(() => _stage = _Stage.activation),
+          appCenter: _center,
         );
         break;
       case _Stage.connection:
@@ -134,6 +185,11 @@ class _RootScreenState extends State<_RootScreen> with WidgetsBindingObserver {
           ),
         );
         break;
+    }
+
+    // Version trop ancienne : rien d'autre n'est accessible.
+    if (_center.blocked && _stage != _Stage.loading) {
+      body = UpdateRequiredScreen(appCenter: _center, kind: _kind);
     }
 
     return PopScope(
