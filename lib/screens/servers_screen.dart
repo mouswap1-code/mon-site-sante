@@ -173,7 +173,12 @@ class _ServersScreenState extends State<ServersScreen> {
               ),
               const SizedBox(width: 12),
               Expanded(
-                child: Text(name.toUpperCase(), maxLines: 1, overflow: TextOverflow.ellipsis, style: Kv.c(18, ls: 1)),
+                // Le nom se réduit pour tenir en entier (ex. « FORFAIT GRATUIT »)
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerLeft,
+                  child: Text(name.toUpperCase(), maxLines: 1, style: Kv.c(18, ls: 1)),
+                ),
               ),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -217,6 +222,31 @@ class _ServersScreenState extends State<ServersScreen> {
                 border: Border.all(color: Kv.border),
               ),
               child: Text(session.code.freeMessage!, style: Kv.t(12, w: FontWeight.w500, color: Kv.goldText)),
+            ),
+          ],
+          if (session.code.isFree) ...[
+            const SizedBox(height: 8),
+            SizedBox(
+              width: double.infinity,
+              height: 44,
+              child: DecoratedBox(
+                decoration: BoxDecoration(gradient: Kv.goldButton, borderRadius: BorderRadius.circular(14)),
+                child: Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(14),
+                    onTap: _openProfile,
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        const Icon(Icons.workspace_premium_rounded, color: Kv.ink, size: 20),
+                        const SizedBox(width: 8),
+                        Text('J\'ai un code d\'abonnement', style: Kv.g(14, FontWeight.w700, color: Kv.ink)),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
             ),
           ],
           const SizedBox(height: 8),
@@ -302,7 +332,8 @@ class _ServersScreenState extends State<ServersScreen> {
               children: [
                 Text('Forfait gratuit · $mbText Mo / jour', style: Kv.g(16, FontWeight.w600, color: Kv.text)),
                 const SizedBox(height: 2),
-                Text('Offert en plus de votre abonnement', style: Kv.t(12, color: Kv.green)),
+                Text(session.code.isFree ? 'Sans code · renouvelé chaque jour' : 'Offert en plus de votre abonnement',
+                    style: Kv.t(12, color: Kv.green)),
               ],
             ),
           ),
@@ -384,7 +415,7 @@ class _ServersScreenState extends State<ServersScreen> {
       );
     }
 
-    final freeCard = server.isFreeServer;
+    final freeCard = server.isFreeServer || session.code.isFree;
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: Container(
@@ -586,10 +617,10 @@ class _ServersScreenState extends State<ServersScreen> {
                         ),
                       )
                     else ...[
-                      for (final s in shown.where((x) => !x.isFreeServer)) _serverCard(session, s),
-                      if (shown.any((x) => x.isFreeServer)) ...[
-                        _freeHeader(session, hasPaid: shown.any((x) => !x.isFreeServer)),
-                        for (final s in shown.where((x) => x.isFreeServer)) _serverCard(session, s),
+                      for (final s in shown.where((x) => !x.isFreeServer && !session.code.isFree)) _serverCard(session, s),
+                      if (shown.any((x) => x.isFreeServer || session.code.isFree)) ...[
+                        _freeHeader(session, hasPaid: shown.any((x) => !x.isFreeServer && !session.code.isFree)),
+                        for (final s in shown.where((x) => x.isFreeServer || session.code.isFree)) _serverCard(session, s),
                       ],
                     ],
                   ],
