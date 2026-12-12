@@ -121,11 +121,17 @@ object SecurityGuard {
     }
 
     private fun attackApps(ctx: Context): String? {
-        // Outils de triche mémoire et de capture de trafic (installés OU en cours).
+        // Noms exacts connus.
         val cheats = setOf(
             "com.gameguardian", "catch_.me.if.you.can", "org.cheatengine.cegui",
             "com.cih.game_cih", "com.sbgamehacker", "cn.lm.sq", "com.gmd.speedtime",
-            "com.cheat.engine", "com.gamehack", "com.shemagames.gameguardian"
+            "com.cheat.engine", "com.gamehack", "com.shemagames.gameguardian",
+            // Lucky Patcher et dérivés (noms techniques qui ne disent pas leur nom)
+            "com.forpda.lp", "com.chelpus.lackypatch", "com.dimonvideo.luckypatcher",
+            "com.android.vending.billing.InAppBillingService.LUCK",
+            "com.android.vending.billing.InAppBillingService.LACK",
+            "com.android.vending.billing.InAppBillingService.COIN",
+            "uret.jasi2169.patcher", "zone.jasi2169.uretpatcher"
         )
         val capture = setOf(
             "com.guoshi.httpcanary", "com.guoshi.httpcanary.premium",
@@ -133,15 +139,38 @@ object SecurityGuard {
             "com.emanuelef.remote_capture", "com.evbadroid.proxymon",
             "jp.co.taosoftware.android.packetcapturewithssl",
             "com.minhui.wifianalyzer", "com.packagesampler.proxy",
-            "com.github.megatronking.netbare"
+            "com.github.megatronking.netbare", "com.reqable.android"
+        )
+        // Mots-clés : attrape aussi les versions « pro », les clones et les
+        // outils que je ne connais pas encore (la liste exacte est sans fin).
+        val cheatWords = listOf(
+            "gameguardian", "cheatengine", "cheat.engine", "game_cih", "gamehack",
+            "sbgamehacker", "luckypatcher", "gamekiller", "xmodgames"
+        )
+        val captureWords = listOf(
+            "httpcanary", "packetcapture", "packet_capture", "reqable", "charlesproxy",
+            "fiddler", "sslcapture", "netcapture", "remote_capture", "proxyman",
+            "netbare", "burpsuite", "mitmproxy", "packetsniffer", "tcpdump", "sniffer",
+            "httptoolkit", "xk72", "wireshark", "httpdebug", "ssldecrypt", "interceptor"
         )
         try {
             val pm = ctx.packageManager
             @Suppress("DEPRECATION", "QueryPermissionsNeeded")
-            val installed = pm.getInstalledPackages(0).mapNotNull { it.packageName }
-            for (p in installed) {
-                if (cheats.contains(p)) return "Outil de triche détecté (GameGuardian)."
-                if (capture.contains(p)) return "Outil de capture de trafic détecté."
+            val installed = pm.getInstalledPackages(0)
+            for (info in installed) {
+                val p = info.packageName ?: continue
+                if (p == ctx.packageName) continue
+                val low = p.lowercase()
+                val isCheat = cheats.contains(p) || cheatWords.any { low.contains(it) }
+                val isCapture = capture.contains(p) || captureWords.any { low.contains(it) }
+                if (!isCheat && !isCapture) continue
+                val name = try {
+                    info.applicationInfo?.let { pm.getApplicationLabel(it).toString() } ?: p
+                } catch (_: Throwable) { p }
+                return if (isCheat)
+                    "Outil de triche détecté : $name. Désinstallez-le pour vous connecter."
+                else
+                    "Outil de capture de trafic détecté : $name. Désinstallez-le pour vous connecter."
             }
         } catch (_: Throwable) {}
         return null
