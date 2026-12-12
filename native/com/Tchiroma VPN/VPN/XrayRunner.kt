@@ -3,18 +3,35 @@ package com.tchiroma.vpn
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.lang.reflect.Proxy
-import java.net.Inet4Address
-import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 
 /**
  * Lance Xray-core (libv2ray.aar) en SOCKS5 local sur 127.0.0.1:10808.
  * Utilise la réflexion pour ne pas casser la compilation si l'API de l'AAR change.
+ *
+ * RÈGLE : la configuration du panel est transmise au moteur TELLE QUELLE.
+ * On ne change que l'entrée SOCKS locale (tun2socks doit la trouver) et on
+ * retire uniquement les règles de routage qui auraient besoin des fichiers
+ * geoip.dat / geosite.dat (absents de l'APK).
+ *
+ * Ce qu'il ne faut SURTOUT PAS toucher :
+ *   - "proxySettings" / "sockopt.dialerProxy" : la sortie passe par une autre
+ *     sortie (chaînage). Indispensable aux configs qui sortent par une
+ *     passerelle HTTP avec en-têtes personnalisés.
+ *   - l'adresse d'une sortie chaînée : c'est le relais qui résout le nom, et
+ *     la passerelle filtre justement sur ce nom d'hôte. La remplacer par une
+ *     IP = le tunnel se monte mais plus aucune donnée ne passe.
+ *   - "allowInsecure" : Xray le gère toujours.
  */
 class XrayRunner(private val ctx: Context) {
     private var controller: Any? = null
+
+    companion object {
+        const val LOG_FILE = "xray.log"
+    }
 
     val isRunning: Boolean
         get() {
@@ -63,7 +80,7 @@ class XrayRunner(private val ctx: Context) {
                 start.invoke(ctrl, cfg, second)
             } else start.invoke(ctrl, cfg)
         } catch (e: java.lang.reflect.InvocationTargetException) {
-            throw IllegalStateException("Xray : " + (e.targetException?.message ?: "démarrage impossible"))
+            throw IllegalStateException("Xray : " + (e.targetException?.message ?: "démarrage impossible") + lastLog())
         }
 
         // Attend que le SOCKS local soit prêt.
@@ -74,7 +91,7 @@ class XrayRunner(private val ctx: Context) {
                 return
             } catch (_: Throwable) { Thread.sleep(200) }
         }
-        throw IllegalStateException("Xray n'a pas démarré (configuration JSON invalide ?).")
+        throw IllegalStateException("Xray n'a pas démarré (configuration JSON invalide ?)." + lastLog())
     }
 
     fun stop() {
@@ -83,12 +100,24 @@ class XrayRunner(private val ctx: Context) {
         controller = null
     }
 
-    // ---- Normalisation de la config du panel ----
+    /** Dernières lignes du journal Xray, pour afficher une erreur utile. */
+    private fun lastLog(): String = try {
+        val f = File(ctx.filesDir, LOG_FILE)
+        if (f.exists() && f.length() > 0) "\n" + f.readText().trim().takeLast(400) else ""
+    } catch (_: Throwable) { "" }
+
+    // ---- Préparation de la config du panel ----
     private fun normalize(raw: String): String {
         val j = try { JSONObject(raw) } catch (_: Throwable) {
             throw IllegalStateException("Config V2Ray/Xray illisible : le champ doit contenir du JSON (pas un lien vless:// ou vmess://).")
         }
-        j.put("log", JSONObject().put("loglevel", "warning"))
+
+        // Journal d'erreurs du moteur : sert au diagnostic quand rien ne passe.
+        val log = File(ctx.filesDir, LOG_FILE)
+        try { log.delete() } catch (_: Throwable) {}
+        j.put("log", JSONObject().put("loglevel", "warning").put("error", log.absolutePath))
+
+        // Entrée SOCKS locale : c'est là que tun2socks (hev) envoie tout le trafic.
         val inb = JSONObject()
             .put("tag", "socks-in")
             .put("listen", "127.0.0.1")
@@ -99,99 +128,47 @@ class XrayRunner(private val ctx: Context) {
         j.remove("inbound")
         j.put("inbounds", JSONArray().put(inb))
 
+        // Sorties : on ne corrige le DNS que pour celles qui se connectent EN DIRECT.
         val outs = j.optJSONArray("outbounds")
-        if (outs != null) for (k in 0 until outs.length()) outs.optJSONObject(k)?.let {
-            migrateOutbound(it)
-            migrateTls(it)
-            resolveOutbound(it)
+        if (outs != null) for (k in 0 until outs.length()) {
+            val ob = outs.optJSONObject(k) ?: continue
+            if (isChained(ob)) continue   // sortie relayée : on ne touche à rien
+            resolveOutbound(ob)
         }
-        stripKey(j, "allowInsecure")
 
-        val routing = j.optJSONObject("routing")
-        if (routing != null) {
-            val s = routing.toString()
-            if (s.contains("geoip") || s.contains("geosite")) j.remove("routing")
-        }
+        cleanRouting(j)
         if (!j.has("dns")) j.put("dns", JSONObject().put("servers", JSONArray().put("8.8.8.8").put("1.1.1.1")))
         return j.toString()
     }
 
-    /** Anciennes configs (v2rayNG...) : "proxySettings" remplacé par "streamSettings.sockopt.dialerProxy". */
-    private fun migrateOutbound(ob: JSONObject) {
-        if (!ob.has("proxySettings")) return
-        val tag = ob.optJSONObject("proxySettings")?.optString("tag").orEmpty()
-        ob.remove("proxySettings")
-        if (tag.isEmpty()) return
-        val ss = ob.optJSONObject("streamSettings") ?: JSONObject().also { ob.put("streamSettings", it) }
-        val so = ss.optJSONObject("sockopt") ?: JSONObject().also { ss.put("sockopt", it) }
-        if (so.optString("dialerProxy").isEmpty()) so.put("dialerProxy", tag)
-    }
-
     /**
-     * "allowInsecure" a été supprimé de Xray. Pour garder le même comportement
-     * (accepter le certificat du serveur), on lit son certificat et on l'épingle
-     * avec "pinnedPeerCertSha256".
+     * Sortie relayée par une autre sortie ("proxySettings" ou "sockopt.dialerProxy").
+     * Son adresse doit rester telle quelle : c'est le relais qui résout le nom,
+     * et la passerelle filtre sur ce nom d'hôte.
      */
-    private fun migrateTls(ob: JSONObject) {
-        val stream = ob.optJSONObject("streamSettings") ?: return
-        val tls = stream.optJSONObject("tlsSettings") ?: return
-        if (!tls.has("allowInsecure")) return
-        val insecure = tls.optBoolean("allowInsecure")
-        tls.remove("allowInsecure")
-        if (!insecure || tls.optString("pinnedPeerCertSha256").isNotEmpty()) return
-        val (host, port) = firstNode(ob) ?: return
-        val sni = tls.optString("serverName").ifEmpty { host }
-        val hash = fetchCertSha256(host, port, sni)
-        if (hash != null) tls.put("pinnedPeerCertSha256", hash)
-        else if (!isIp(host) && sni != host && tls.optString("verifyPeerCertByName").isEmpty())
-            tls.put("verifyPeerCertByName", host)
+    private fun isChained(ob: JSONObject): Boolean {
+        val ps = ob.optJSONObject("proxySettings")
+        if (ps != null && ps.optString("tag").isNotEmpty()) return true
+        val so = ob.optJSONObject("streamSettings")?.optJSONObject("sockopt") ?: return false
+        return so.optString("dialerProxy").isNotEmpty()
     }
 
-    private fun firstNode(ob: JSONObject): Pair<String, Int>? {
-        val st = ob.optJSONObject("settings") ?: return null
-        val n = st.optJSONArray("vnext")?.optJSONObject(0)
-            ?: st.optJSONArray("servers")?.optJSONObject(0)
-            ?: (if (st.has("address")) st else null)
-            ?: return null
-        val h = n.optString("address")
-        if (h.isEmpty()) return null
-        return Pair(h, n.optInt("port", 443))
-    }
-
-    /** Empreinte SHA-256 (hex) du certificat présenté par le serveur. */
-    private fun fetchCertSha256(host: String, port: Int, sni: String): String? = try {
-        val tm = arrayOf<javax.net.ssl.TrustManager>(object : javax.net.ssl.X509TrustManager {
-            override fun checkClientTrusted(c: Array<java.security.cert.X509Certificate>?, a: String?) {}
-            override fun checkServerTrusted(c: Array<java.security.cert.X509Certificate>?, a: String?) {}
-            override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = arrayOf()
-        })
-        val ctx = javax.net.ssl.SSLContext.getInstance("TLS")
-        ctx.init(null, tm, java.security.SecureRandom())
-        val raw = Socket()
-        raw.connect(InetSocketAddress(host, port), 8000)
-        raw.soTimeout = 8000
-        val ssl = ctx.socketFactory.createSocket(raw, sni, port, true) as javax.net.ssl.SSLSocket
-        if (!isIp(sni)) {
-            val p = ssl.sslParameters
-            p.serverNames = listOf(javax.net.ssl.SNIHostName(sni))
-            ssl.sslParameters = p
+    /** Retire uniquement les règles qui réclament geoip.dat / geosite.dat. */
+    private fun cleanRouting(j: JSONObject) {
+        val routing = j.optJSONObject("routing") ?: return
+        val rules = routing.optJSONArray("rules")
+        if (rules == null) {
+            if (routing.toString().contains("geoip:") || routing.toString().contains("geosite:")) j.remove("routing")
+            return
         }
-        ssl.startHandshake()
-        val cert = ssl.session.peerCertificates[0].encoded
-        try { ssl.close() } catch (_: Throwable) {}
-        java.security.MessageDigest.getInstance("SHA-256").digest(cert)
-            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
-    } catch (_: Throwable) { null }
-
-    private fun stripKey(o: Any?, key: String) {
-        when (o) {
-            is JSONObject -> {
-                o.remove(key)
-                val names = o.keys().asSequence().toList()
-                for (k in names) stripKey(o.opt(k), key)
-            }
-            is JSONArray -> for (i in 0 until o.length()) stripKey(o.opt(i), key)
+        val keep = JSONArray()
+        for (i in 0 until rules.length()) {
+            val r = rules.opt(i) ?: continue
+            val s = r.toString()
+            if (s.contains("geoip:") || s.contains("geosite:")) continue
+            keep.put(r)
         }
+        if (keep.length() == 0) j.remove("routing") else routing.put("rules", keep)
     }
 
     private fun isIp(h: String) = h.contains(':') || Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(h)
