@@ -197,7 +197,7 @@ class XrayRunner(private val ctx: Context) {
     private fun isIp(h: String) = h.contains(':') || Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(h)
 
     private fun resolve(h: String): String? = try {
-        InetAddress.getAllByName(h).firstOrNull { it is Inet4Address }?.hostAddress
+        HostResolver.resolve(h).hostAddress
     } catch (_: Throwable) { null }
 
     private fun resolveOutbound(ob: JSONObject) {
