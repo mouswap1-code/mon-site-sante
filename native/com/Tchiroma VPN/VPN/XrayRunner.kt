@@ -138,13 +138,17 @@ class XrayRunner(private val ctx: Context) {
         j.put("log", JSONObject().put("loglevel", "warning").put("error", log.absolutePath))
 
         // Entrée SOCKS locale : c'est là que tun2socks (hev) envoie tout le trafic.
+        // On impose l'adresse et le port, mais on garde le réglage "sniffing"
+        // choisi dans la config : certains serveurs attendent l'adresse IP brute.
+        val sniffing = j.optJSONArray("inbounds")?.optJSONObject(0)?.optJSONObject("sniffing")
+            ?: JSONObject().put("enabled", true).put("destOverride", JSONArray().put("http").put("tls"))
         val inb = JSONObject()
             .put("tag", "socks-in")
             .put("listen", "127.0.0.1")
             .put("port", TchiromaVpnService.SOCKS_PORT)
             .put("protocol", "socks")
             .put("settings", JSONObject().put("auth", "noauth").put("udp", true).put("ip", "127.0.0.1"))
-            .put("sniffing", JSONObject().put("enabled", true).put("destOverride", JSONArray().put("http").put("tls")))
+            .put("sniffing", sniffing)
         j.remove("inbound")
         j.put("inbounds", JSONArray().put(inb))
 
