@@ -27,6 +27,7 @@ import java.net.Socket
  */
 class XrayRunner(private val ctx: Context) {
     private var controller: Any? = null
+    private var relay: PayloadRelay? = null
 
     companion object {
         const val LOG_FILE = "xray.log"
@@ -43,21 +44,92 @@ class XrayRunner(private val ctx: Context) {
 
     fun start(configJson: String) {
         initEnv()
+        val cfg = try { preparePayloadRelay(configJson) } catch (e: Throwable) { stop(); throw e }
         try {
-            launch(normalize(configJson, false))
+            launch(normalize(cfg, false))
         } catch (e: IllegalStateException) {
             // Certaines versions de Xray refusent "allowInsecure" : on réessaie
             // sans, le certificat du serveur sera vérifié normalement.
-            if (!(e.message ?: "").contains("allowInsecure", true)) throw e
-            stop()
-            launch(normalize(configJson, true))
+            if (!(e.message ?: "").contains("allowInsecure", true)) { stop(); throw e }
+            stopCore()
+            try { launch(normalize(cfg, true)) } catch (e2: Throwable) { stop(); throw e2 }
         }
     }
 
     fun stop() {
+        stopCore()
+        try { relay?.stop() } catch (_: Throwable) {}
+        relay = null
+    }
+
+    private fun stopCore() {
         val c = controller ?: return
         try { c.javaClass.methods.firstOrNull { it.name == "stopLoop" }?.invoke(c) } catch (_: Throwable) {}
         controller = null
+    }
+
+    // ---- Mode « Proxy -> Target » (format DarkTunnel du panel) ----
+
+    /**
+     * Si le panel a ajouté "tchiromaPayload" (proxy + payload), on démarre un
+     * relais local qui envoie le payload au proxy comme DarkTunnel, et la sortie
+     * VLESS passe par ce relais au lieu du proxy HTTP de Xray (qui exige une
+     * réponse 200 et n'envoie pas le payload tel quel).
+     */
+    private fun preparePayloadRelay(raw: String): String {
+        val j = try { JSONObject(raw) } catch (_: Throwable) { return raw }
+        val tp = j.optJSONObject("tchiromaPayload") ?: return raw
+        j.remove("tchiromaPayload")
+        val proxy = tp.optString("proxy").trim()
+        if (proxy.isEmpty()) return j.toString()
+        val outTag = tp.optString("outbound", "proxy")
+        val dialerTag = tp.optString("dialer", "dt-proxy")
+
+        val outs = j.optJSONArray("outbounds") ?: throw IllegalStateException("Config VLESS sans sortie.")
+        var main: JSONObject? = null
+        for (k in 0 until outs.length()) {
+            val ob = outs.optJSONObject(k) ?: continue
+            if (ob.optString("tag") == outTag) { main = ob; break }
+        }
+        val m: JSONObject = main ?: outs.optJSONObject(0) ?: throw IllegalStateException("Config VLESS sans sortie.")
+        val node = m.optJSONObject("settings")?.optJSONArray("vnext")?.optJSONObject(0)
+            ?: throw IllegalStateException("Config VLESS : serveur cible introuvable.")
+        val targetHost = node.optString("address")
+        val targetPort = node.optInt("port", 443)
+
+        val (ph, pp) = splitHostPort(proxy, 8080)
+        val r = PayloadRelay(ph, pp, tp.optString("payload"), targetHost, targetPort)
+        val port = r.start()
+        relay = r
+
+        // La sortie VLESS se connecte au relais local ; SNI et Host restent ceux de la cible.
+        val stream = m.optJSONObject("streamSettings") ?: JSONObject().also { m.put("streamSettings", it) }
+        keepName(stream, targetHost)
+        node.put("address", "127.0.0.1")
+        node.put("port", port)
+        stream.optJSONObject("sockopt")?.let { so ->
+            if (so.optString("dialerProxy") == dialerTag) so.remove("dialerProxy")
+            if (so.length() == 0) stream.remove("sockopt")
+        }
+        m.remove("proxySettings")
+        val keep = JSONArray()
+        for (k in 0 until outs.length()) {
+            val ob = outs.opt(k)
+            if (ob is JSONObject && ob.optString("tag") == dialerTag) continue
+            keep.put(ob)
+        }
+        j.put("outbounds", keep)
+        CrashReporter.step("relais payload actif : 127.0.0.1:$port -> $ph:$pp -> $targetHost:$targetPort")
+        return j.toString()
+    }
+
+    private fun splitHostPort(s: String, def: Int): Pair<String, Int> {
+        val t = s.trim().replace(Regex("^[a-zA-Z0-9+.-]+://"), "").substringBefore('/')
+        Regex("^\\[([^\\]]+)\\](?::(\\d+))?$").find(t)?.let { m ->
+            return m.groupValues[1] to (m.groupValues[2].toIntOrNull() ?: def)
+        }
+        val i = t.lastIndexOf(':')
+        return if (i > 0 && t.indexOf(':') == i) t.substring(0, i) to (t.substring(i + 1).toIntOrNull() ?: def) else t to def
     }
 
     // ---- Démarrage du moteur ----
