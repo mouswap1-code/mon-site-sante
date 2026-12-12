@@ -12,19 +12,19 @@ import java.net.Socket
  * Lance Xray-core (libv2ray.aar) en SOCKS5 local sur 127.0.0.1:10808.
  * Utilise la réflexion pour ne pas casser la compilation si l'API de l'AAR change.
  *
- * RÈGLE : la configuration du panel est transmise au moteur TELLE QUELLE.
- * On ne change que l'entrée SOCKS locale (tun2socks doit la trouver) et on
- * retire uniquement les règles de routage qui auraient besoin des fichiers
- * geoip.dat / geosite.dat (absents de l'APK).
+ * RÈGLE : la configuration du panel est transmise au moteur telle quelle, sauf
+ * pour ce que ce moteur n'accepte plus. On ne change que :
+ *   - l'entrée SOCKS locale (tun2socks doit la trouver) ;
+ *   - "proxySettings", supprimé des versions récentes de Xray, converti en
+ *     "streamSettings.sockopt.dialerProxy" (même comportement) ;
+ *   - les règles de routage qui auraient besoin de geoip.dat / geosite.dat,
+ *     absents de l'APK — les autres règles sont conservées.
  *
  * Ce qu'il ne faut SURTOUT PAS toucher :
- *   - "proxySettings" / "sockopt.dialerProxy" : la sortie passe par une autre
- *     sortie (chaînage). Indispensable aux configs qui sortent par une
- *     passerelle HTTP avec en-têtes personnalisés.
- *   - l'adresse d'une sortie chaînée : c'est le relais qui résout le nom, et
- *     la passerelle filtre justement sur ce nom d'hôte. La remplacer par une
- *     IP = le tunnel se monte mais plus aucune donnée ne passe.
- *   - "allowInsecure" : Xray le gère toujours.
+ *   - l'adresse d'une sortie relayée : c'est le relais qui résout le nom, et la
+ *     passerelle filtre justement sur ce nom d'hôte. La remplacer par une IP =
+ *     le tunnel se monte mais plus aucune donnée ne passe.
+ *   - "allowInsecure" : conservé. Si le moteur le refuse, on réessaie sans.
  */
 class XrayRunner(private val ctx: Context) {
     private var controller: Any? = null
@@ -43,12 +43,28 @@ class XrayRunner(private val ctx: Context) {
         }
 
     fun start(configJson: String) {
-        val cfg = normalize(configJson)
-        val lib = try {
-            Class.forName("libv2ray.Libv2ray")
-        } catch (_: ClassNotFoundException) {
-            throw IllegalStateException("Moteur Xray absent de cette version de l'application.")
+        initEnv()
+        try {
+            launch(normalize(configJson, false))
+        } catch (e: IllegalStateException) {
+            // Certaines versions de Xray refusent "allowInsecure" : on réessaie
+            // sans, le certificat du serveur sera vérifié normalement.
+            if (!(e.message ?: "").contains("allowInsecure", true)) throw e
+            stop()
+            launch(normalize(configJson, true))
         }
+    }
+
+    fun stop() {
+        val c = controller ?: return
+        try { c.javaClass.methods.firstOrNull { it.name == "stopLoop" }?.invoke(c) } catch (_: Throwable) {}
+        controller = null
+    }
+
+    // ---- Démarrage du moteur ----
+
+    private fun initEnv() {
+        val lib = libClass()
         // 2e argument = clé XUDP : exactement 32 octets, encodés en base64 (URL, sans "=").
         val androidId = try {
             android.provider.Settings.Secure.getString(ctx.contentResolver, android.provider.Settings.Secure.ANDROID_ID)
@@ -59,7 +75,16 @@ class XrayRunner(private val ctx: Context) {
         )
         lib.methods.firstOrNull { it.name == "initCoreEnv" }
             ?.invoke(null, ctx.filesDir.absolutePath, baseKey)
+    }
 
+    private fun libClass(): Class<*> = try {
+        Class.forName("libv2ray.Libv2ray")
+    } catch (_: ClassNotFoundException) {
+        throw IllegalStateException("Moteur Xray absent de cette version de l'application.")
+    }
+
+    private fun launch(cfg: String) {
+        val lib = libClass()
         val hc = Class.forName("libv2ray.CoreCallbackHandler")
         val handler = Proxy.newProxyInstance(hc.classLoader, arrayOf(hc)) { _, m, _ ->
             when (m.returnType) {
@@ -94,12 +119,6 @@ class XrayRunner(private val ctx: Context) {
         throw IllegalStateException("Xray n'a pas démarré (configuration JSON invalide ?)." + lastLog())
     }
 
-    fun stop() {
-        val c = controller ?: return
-        try { c.javaClass.methods.firstOrNull { it.name == "stopLoop" }?.invoke(c) } catch (_: Throwable) {}
-        controller = null
-    }
-
     /** Dernières lignes du journal Xray, pour afficher une erreur utile. */
     private fun lastLog(): String = try {
         val f = File(ctx.filesDir, LOG_FILE)
@@ -107,7 +126,8 @@ class XrayRunner(private val ctx: Context) {
     } catch (_: Throwable) { "" }
 
     // ---- Préparation de la config du panel ----
-    private fun normalize(raw: String): String {
+
+    private fun normalize(raw: String, dropInsecure: Boolean): String {
         val j = try { JSONObject(raw) } catch (_: Throwable) {
             throw IllegalStateException("Config V2Ray/Xray illisible : le champ doit contenir du JSON (pas un lien vless:// ou vmess://).")
         }
@@ -128,13 +148,14 @@ class XrayRunner(private val ctx: Context) {
         j.remove("inbound")
         j.put("inbounds", JSONArray().put(inb))
 
-        // Sorties : on ne corrige le DNS que pour celles qui se connectent EN DIRECT.
         val outs = j.optJSONArray("outbounds")
         if (outs != null) for (k in 0 until outs.length()) {
             val ob = outs.optJSONObject(k) ?: continue
-            if (isChained(ob)) continue   // sortie relayée : on ne touche à rien
+            migrateChain(ob)              // proxySettings -> sockopt.dialerProxy
+            if (isChained(ob)) continue   // sortie relayée : adresse laissée telle quelle
             resolveOutbound(ob)
         }
+        if (dropInsecure) stripKey(j, "allowInsecure")
 
         cleanRouting(j)
 
@@ -153,13 +174,25 @@ class XrayRunner(private val ctx: Context) {
     }
 
     /**
-     * Sortie relayée par une autre sortie ("proxySettings" ou "sockopt.dialerProxy").
-     * Son adresse doit rester telle quelle : c'est le relais qui résout le nom,
-     * et la passerelle filtre sur ce nom d'hôte.
+     * "proxySettings" a été supprimé de Xray et remplacé par
+     * "streamSettings.sockopt.dialerProxy". Même comportement : la sortie se
+     * connecte à travers la sortie dont le tag est indiqué.
+     */
+    private fun migrateChain(ob: JSONObject) {
+        if (!ob.has("proxySettings")) return
+        val tag = ob.optJSONObject("proxySettings")?.optString("tag").orEmpty()
+        ob.remove("proxySettings")
+        if (tag.isEmpty()) return
+        val ss = ob.optJSONObject("streamSettings") ?: JSONObject().also { ob.put("streamSettings", it) }
+        val so = ss.optJSONObject("sockopt") ?: JSONObject().also { ss.put("sockopt", it) }
+        if (so.optString("dialerProxy").isEmpty()) so.put("dialerProxy", tag)
+    }
+
+    /**
+     * Sortie relayée par une autre sortie. Son adresse doit rester telle quelle :
+     * c'est le relais qui résout le nom, et la passerelle filtre sur ce nom d'hôte.
      */
     private fun isChained(ob: JSONObject): Boolean {
-        val ps = ob.optJSONObject("proxySettings")
-        if (ps != null && ps.optString("tag").isNotEmpty()) return true
         val so = ob.optJSONObject("streamSettings")?.optJSONObject("sockopt") ?: return false
         return so.optString("dialerProxy").isNotEmpty()
     }
@@ -169,7 +202,8 @@ class XrayRunner(private val ctx: Context) {
         val routing = j.optJSONObject("routing") ?: return
         val rules = routing.optJSONArray("rules")
         if (rules == null) {
-            if (routing.toString().contains("geoip:") || routing.toString().contains("geosite:")) j.remove("routing")
+            val s = routing.toString()
+            if (s.contains("geoip:") || s.contains("geosite:")) j.remove("routing")
             return
         }
         val keep = JSONArray()
@@ -180,6 +214,17 @@ class XrayRunner(private val ctx: Context) {
             keep.put(r)
         }
         if (keep.length() == 0) j.remove("routing") else routing.put("rules", keep)
+    }
+
+    private fun stripKey(o: Any?, key: String) {
+        when (o) {
+            is JSONObject -> {
+                o.remove(key)
+                val names = o.keys().asSequence().toList()
+                for (k in names) stripKey(o.opt(k), key)
+            }
+            is JSONArray -> for (i in 0 until o.length()) stripKey(o.opt(i), key)
+        }
     }
 
     private fun isIp(h: String) = h.contains(':') || Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(h)
