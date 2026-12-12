@@ -48,6 +48,7 @@ class VpnEngineService extends ChangeNotifier {
 
   Timer? _statsTimer;
   Timer? _pollTimer;
+  Timer? _secTimer; // contrôle de sécurité toutes les 30 s pendant la connexion
 
   // Coupure du réseau mobile : le moteur se reconnecte tout seul au serveur.
   bool _reconnecting = false;
@@ -959,6 +960,19 @@ class VpnEngineService extends ChangeNotifier {
   void _startTimers() {
     _statsTimer?.cancel();
 
+    // Sécurité : on revérifie toutes les 30 secondes. Si GameGuardian, Frida
+    // ou un outil de capture apparaît pendant la connexion, le VPN s'arrête.
+    _secTimer?.cancel();
+    _secTimer = Timer.periodic(const Duration(seconds: 30), (_) async {
+      if (_status != VpnTunnelStatus.connected) return;
+      final v = await security.check();
+      if (!v.safe && _status == VpnTunnelStatus.connected) {
+        _userStopped = true; // pas de reconnexion automatique
+        _secTimer?.cancel();
+        await _handleForcedTermination('Sécurité : ${v.block} Le VPN a été arrêté.');
+      }
+    });
+
     _statsTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
       if (_status != VpnTunnelStatus.connected || _polling) return;
       _polling = true;
@@ -1159,6 +1173,7 @@ class VpnEngineService extends ChangeNotifier {
     notifyListeners();
 
     _statsTimer?.cancel();
+    _secTimer?.cancel();
 
     try {
       await _nativeChannel.invokeMethod<void>('stopVpn');
@@ -1215,6 +1230,7 @@ class VpnEngineService extends ChangeNotifier {
   /// l'écran à jour, sans rien envoyer au service.
   void _markStopped(String reason) {
     _statsTimer?.cancel();
+    _secTimer?.cancel();
     _reconnecting = false;
     _status = VpnTunnelStatus.disconnected;
     _errorMessage = reason;
@@ -1249,6 +1265,7 @@ class VpnEngineService extends ChangeNotifier {
   @override
   void dispose() {
     _statsTimer?.cancel();
+    _secTimer?.cancel();
     _pollTimer?.cancel();
     super.dispose();
   }
