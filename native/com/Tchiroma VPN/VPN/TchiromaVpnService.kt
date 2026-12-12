@@ -47,6 +47,7 @@ class TchiromaVpnService : VpnService() {
     @Volatile private var gen = 0
 
     override fun onCreate() {
+        HostResolver.init(this)
         super.onCreate()
         CrashReporter.install(this)
         VpnState.init(this)
@@ -155,7 +156,7 @@ class TchiromaVpnService : VpnService() {
         else if (m.contains("Connection refused", true))
             m = "Connexion refusée par le serveur."
         else if (m.contains("Unable to resolve", true) || m.contains("UnknownHost", true))
-            m = "Nom de domaine introuvable (vérifiez l'adresse du serveur)."
+            m = "Serveur introuvable : le réseau ne répond pas. Vérifiez que les données mobiles sont activées sur la bonne SIM, puis réessayez."
         else if (e is UnsatisfiedLinkError)
             m = "Module tun2socks absent ou invalide dans l'APK ($m)."
         return m
