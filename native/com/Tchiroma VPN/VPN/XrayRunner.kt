@@ -137,7 +137,18 @@ class XrayRunner(private val ctx: Context) {
         }
 
         cleanRouting(j)
-        if (!j.has("dns")) j.put("dns", JSONObject().put("servers", JSONArray().put("8.8.8.8").put("1.1.1.1")))
+
+        // DNS : une seule famille d'adresses (IPv4). Supprime une requête AAAA
+        // inutile par domaine — chacune coûte un aller-retour complet dans le
+        // tunnel — et évite les tentatives IPv6 qui expirent sur réseau mobile.
+        val dns = j.optJSONObject("dns")
+        if (dns == null) {
+            j.put("dns", JSONObject()
+                .put("servers", JSONArray().put("8.8.8.8").put("1.1.1.1"))
+                .put("queryStrategy", "UseIPv4"))
+        } else if (dns.optString("queryStrategy").isEmpty()) {
+            dns.put("queryStrategy", "UseIPv4")
+        }
         return j.toString()
     }
 
