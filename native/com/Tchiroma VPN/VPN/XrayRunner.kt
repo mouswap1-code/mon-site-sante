@@ -29,8 +29,11 @@ import java.net.Socket
 class XrayRunner(private val ctx: Context) {
     private var controller: Any? = null
 
+    private val relays = ArrayList<PayloadRelay>()
+
     companion object {
         const val LOG_FILE = "xray.log"
+        const val RELAY_LOG = "relay.log"
     }
 
     val isRunning: Boolean
@@ -56,9 +59,15 @@ class XrayRunner(private val ctx: Context) {
     }
 
     fun stop() {
+        stopRelays()
         val c = controller ?: return
         try { c.javaClass.methods.firstOrNull { it.name == "stopLoop" }?.invoke(c) } catch (_: Throwable) {}
         controller = null
+    }
+
+    private fun stopRelays() {
+        for (r in relays) try { r.stop() } catch (_: Throwable) {}
+        relays.clear()
     }
 
     // ---- Démarrage du moteur ----
@@ -161,6 +170,7 @@ class XrayRunner(private val ctx: Context) {
         }
         if (dropInsecure) stripKey(j, "allowInsecure")
 
+        setupRelays(outs)
         cleanRouting(j)
 
         // DNS : une seule famille d'adresses (IPv4). Supprime une requête AAAA
@@ -175,6 +185,66 @@ class XrayRunner(private val ctx: Context) {
             dns.put("queryStrategy", "UseIPv4")
         }
         return j.toString()
+    }
+
+    /**
+     * Passerelles HTTP à en-têtes imposés (« payload »).
+     *
+     * Xray réécrit lui-même l'en-tête « Host » de sa requête CONNECT : celui de
+     * la configuration est perdu, et la passerelle ne reconnaît plus sa
+     * signature. On intercale donc notre propre relais, qui écrit le CONNECT
+     * octet par octet comme la configuration le demande. Xray se connecte au
+     * relais en local et ne voit plus qu'un proxy HTTP ordinaire.
+     *
+     * Ne concerne que les sorties HTTP utilisées comme relais ET porteuses
+     * d'en-têtes : tout le reste des configurations passe par Xray comme avant.
+     */
+    private fun setupRelays(outs: JSONArray?) {
+        stopRelays()
+        if (outs == null) return
+        val log = File(ctx.filesDir, RELAY_LOG)
+        try { log.delete() } catch (_: Throwable) {}
+
+        val usedAsDialer = HashSet<String>()
+        for (k in 0 until outs.length()) {
+            val tag = outs.optJSONObject(k)?.optJSONObject("streamSettings")
+                ?.optJSONObject("sockopt")?.optString("dialerProxy").orEmpty()
+            if (tag.isNotEmpty()) usedAsDialer.add(tag)
+        }
+        if (usedAsDialer.isEmpty()) return
+
+        for (k in 0 until outs.length()) {
+            val ob = outs.optJSONObject(k) ?: continue
+            if (!usedAsDialer.contains(ob.optString("tag"))) continue
+            if (!ob.optString("protocol").equals("http", true)) continue
+            val st = ob.optJSONObject("settings") ?: continue
+            val hdr = st.optJSONObject("headers") ?: continue
+            if (hdr.length() == 0) continue
+            val srv = st.optJSONArray("servers")?.optJSONObject(0) ?: continue
+            val host = srv.optString("address")
+            if (host.isEmpty()) continue
+
+            // L'ordre des en-têtes est conservé : certaines passerelles y sont sensibles.
+            val list = ArrayList<Pair<String, String>>()
+            val keys = hdr.keys()
+            while (keys.hasNext()) { val key = keys.next(); list.add(Pair(key, hdr.optString(key))) }
+
+            val relay = PayloadRelay(host, srv.optInt("port", 8080), list, basicAuth(srv), log)
+            val localPort = try { relay.start() } catch (_: Throwable) { continue }
+            relays.add(relay)
+            srv.put("address", "127.0.0.1").put("port", localPort)
+            st.remove("headers")
+        }
+    }
+
+    private fun basicAuth(srv: JSONObject): String? {
+        val u = srv.optJSONArray("users")?.optJSONObject(0) ?: return null
+        val user = u.optString("user").ifEmpty { u.optString("username") }
+        if (user.isEmpty()) return null
+        val pass = u.optString("pass").ifEmpty { u.optString("password") }
+        return android.util.Base64.encodeToString(
+            "$user:$pass".toByteArray(), android.util.Base64.NO_WRAP
+        )
     }
 
     /**
