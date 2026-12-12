@@ -179,35 +179,7 @@ class TchiromaVpnService : VpnService() {
         val log = CrashReporter.hevLog() ?: File(filesDir, "hev.log")
         try { log.delete() } catch (_: Throwable) {}
         val conf = File(filesDir, "hev.yml")
-        CrashReporter.step("démarrage tun2socks (hev)")
-        // Réglages de débit d'abord ; si cette version de tun2socks ne les
-        // reconnaît pas, on repart sur la configuration minimale.
-        if (!startTun2Socks(conf, log, pfd, true) && !startTun2Socks(conf, log, pfd, false))
-            throw IllegalStateException("Le module tun2socks n'a pas pu démarrer.")
-        hevStarted = true
-    }
-
-    private fun startTun2Socks(conf: File, log: File, pfd: ParcelFileDescriptor, tuned: Boolean): Boolean = try {
-        conf.writeText(hevConfig(log, tuned))
-        TProxyService.TProxyStartService(conf.absolutePath, pfd.fd)
-    } catch (_: Throwable) { false }
-
-    /**
-     * Configuration de tun2socks.
-     *
-     * Réglages de débit (tuned) :
-     *   connect-timeout      : 10 s — le temps qu'une poignée de main complète
-     *                          (passerelle + TLS + WebSocket) aboutisse en 3G.
-     *   read-write-timeout   : 5 min au lieu de 1 min — les connexions au repos
-     *                          (messageries, lecture vidéo en pause) ne sont
-     *                          plus coupées puis rouvertes.
-     *   limit-nofile         : 65535 — beaucoup d'onglets / d'applis en même temps.
-     *   tcp-buffer-size      : 128 Ko au lieu de 64 Ko — moins d'allers-retours
-     *                          sur les gros téléchargements.
-     *   udp-recv-buffer-size : 512 Ko — appels et jeux plus fluides.
-     */
-    private fun hevConfig(log: File, tuned: Boolean): String {
-        val base =
+        conf.writeText(
             "tunnel:\n" +
             "  mtu: 8500\n" +
             "  ipv4: 198.18.0.1\n" +
@@ -216,16 +188,14 @@ class TchiromaVpnService : VpnService() {
             "  address: 127.0.0.1\n" +
             "  udp: 'udp'\n" +
             "misc:\n" +
-            "  task-stack-size: 81920\n"
-        val speed = if (!tuned) "" else
-            "  connect-timeout: 10000\n" +
-            "  read-write-timeout: 300000\n" +
-            "  limit-nofile: 65535\n" +
-            "  tcp-buffer-size: 131072\n" +
-            "  udp-recv-buffer-size: 524288\n"
-        return base + speed +
+            "  task-stack-size: 81920\n" +
             "  log-file: ${log.absolutePath}\n" +
             "  log-level: warn\n"
+        )
+        CrashReporter.step("démarrage tun2socks (hev)")
+        if (!TProxyService.TProxyStartService(conf.absolutePath, pfd.fd))
+            throw IllegalStateException("Le module tun2socks n'a pas pu démarrer.")
+        hevStarted = true
     }
 
     private fun monitor(my: Int) {
@@ -241,9 +211,7 @@ class TchiromaVpnService : VpnService() {
         while (alive(my)) {
             try { Thread.sleep(1000) } catch (_: InterruptedException) { return }
             if (!alive(my)) return
-            // Le ping traverse le tunnel : toutes les 30 s suffit. Plus souvent,
-            // il consomme du quota et occupe la liaison pour rien.
-            if (tick % 30 == 1) startPing(my)
+            if (tick % 10 == 1) startPing(my) // vrai ping toutes les 10 s
             tick++
             val st = try { TProxyService.TProxyGetStats() } catch (_: Throwable) { null }
             val sk = socks
@@ -276,14 +244,6 @@ class TchiromaVpnService : VpnService() {
                 fail("L'accès à ce serveur a expiré. Tunnel fermé.", my)
                 return
             }
-            // Tunnel monté mais rien ne revient : inutile d'afficher « Protégé »
-            // pendant que le client ne peut rien faire. On coupe et on explique.
-            // Seuil prudent : au moins 50 Ko envoyés, plus d'une minute, 0 octet reçu.
-            if (VpnState.rx == 0L && VpnState.tx >= 50_000L && tick > 60) {
-                try { File(filesDir, CFG_FILE).delete() } catch (_: Throwable) {}
-                fail("Le tunnel est monté mais ne reçoit aucune donnée.\n" + engineLog(), my)
-                return
-            }
             val t = ssh
             if (t != null && !t.isAlive) {
                 // Reconnexion automatique sans couper le VPN.
@@ -291,29 +251,6 @@ class TchiromaVpnService : VpnService() {
             }
             if (xray != null && xray?.isRunning == false) { fail("Le moteur Xray s'est arrêté.", my); return }
         }
-    }
-
-    /** Derniers messages des deux moteurs, pour un diagnostic lisible à l'écran. */
-    private fun engineLog(): String {
-        val sb = StringBuilder()
-        try {
-            val x = File(filesDir, XrayRunner.LOG_FILE)
-            if (x.exists() && x.length() > 0)
-                sb.append("\n--- Xray ---\n").append(x.readText().trim().takeLast(700))
-        } catch (_: Throwable) {}
-        try {
-            val r = File(filesDir, XrayRunner.RELAY_LOG)
-            if (r.exists() && r.length() > 0)
-                sb.append("\n--- Passerelle ---\n").append(r.readText().trim().takeLast(500))
-        } catch (_: Throwable) {}
-        try {
-            val h = File(filesDir, "hev.log")
-            if (h.exists() && h.length() > 0)
-                sb.append("\n--- tun2socks ---\n").append(h.readText().trim().takeLast(400))
-        } catch (_: Throwable) {}
-        if (sb.isEmpty())
-            sb.append("Aucun message d'erreur des moteurs : la passerelle ou le serveur ne répond pas.")
-        return sb.toString()
     }
 
     @Volatile private var pinging = false
