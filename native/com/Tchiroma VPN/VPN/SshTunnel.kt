@@ -38,6 +38,14 @@ class SshTunnel(private val c: JSONObject) {
             } catch (e: Throwable) {
                 last = e
                 val m = (e.message ?: "") + " " + (e.cause?.message ?: "")
+                // Vieil Android (TV, box) sans courbes elliptiques : on repasse
+                // en mode compatible (RSA + Diffie-Hellman) et on réessaie.
+                if (!legacy && (m.contains("NoSuchAlgorithm", true) || m.contains("EC ", false) ||
+                        m.contains("AlgorithmParameters", true) || m.contains("ECDH", false))) {
+                    legacy = true
+                    try { if (::session.isInitialized) session.disconnect() } catch (_: Throwable) {}
+                    continue
+                }
                 val retryable = m.contains("reset", true) || m.contains("timed out", true) ||
                     m.contains("timeout", true) || m.contains("Broken pipe", true) ||
                     m.contains("banni", true) || m.contains("closed", true) || m.contains("ferm", true)
@@ -48,6 +56,18 @@ class SshTunnel(private val c: JSONObject) {
         }
         throw last ?: IllegalStateException("Connexion SSH impossible.")
     }
+
+    // Mode compatible pour les vieux Android (TV, box) qui ne gèrent pas
+    // les courbes elliptiques (erreur « EC AlgorithmParameters not available »).
+    private var legacy: Boolean = !ecSupported()
+
+    private fun ecSupported(): Boolean = try {
+        val ap = java.security.AlgorithmParameters.getInstance("EC")
+        ap.init(java.security.spec.ECGenParameterSpec("secp256r1"))
+        java.security.KeyPairGenerator.getInstance("EC").initialize(256)
+        javax.crypto.KeyAgreement.getInstance("ECDH")
+        true
+    } catch (_: Throwable) { false }
 
     private fun connectOnce() {
         val user = c.optString("user")
@@ -68,13 +88,21 @@ class SshTunnel(private val c: JSONObject) {
         s.setPassword(pass)
         s.setProxy(proxy)
         s.setConfig("StrictHostKeyChecking", "no")
-        try {
-            s.setConfig("server_host_key", s.getConfig("server_host_key") + ",ssh-rsa")
-        } catch (_: Throwable) {}
         s.setConfig("PreferredAuthentications", "password,keyboard-interactive")
-        // Échange de clés rapide sur téléphone (les DH 4096/8192 bits prennent plusieurs secondes).
-        s.setConfig("kex", "ecdh-sha2-nistp256,curve25519-sha256,curve25519-sha256@libssh.org," +
-            "ecdh-sha2-nistp384,diffie-hellman-group14-sha256,diffie-hellman-group-exchange-sha256,diffie-hellman-group14-sha1")
+        if (legacy) {
+            // Vieil Android : uniquement RSA et Diffie-Hellman (pas de courbes elliptiques).
+            s.setConfig("server_host_key", "rsa-sha2-512,rsa-sha2-256,ssh-rsa")
+            s.setConfig("kex", "diffie-hellman-group14-sha256,diffie-hellman-group-exchange-sha256," +
+                "diffie-hellman-group14-sha1,diffie-hellman-group16-sha512")
+            CrashReporter.step("SSH en mode compatible (Android sans courbes elliptiques)")
+        } else {
+            try {
+                s.setConfig("server_host_key", s.getConfig("server_host_key") + ",ssh-rsa")
+            } catch (_: Throwable) {}
+            // Échange de clés rapide sur téléphone (les DH 4096/8192 bits prennent plusieurs secondes).
+            s.setConfig("kex", "ecdh-sha2-nistp256,curve25519-sha256,curve25519-sha256@libssh.org," +
+                "ecdh-sha2-nistp384,diffie-hellman-group14-sha256,diffie-hellman-group-exchange-sha256,diffie-hellman-group14-sha1")
+        }
         // AES matériel du téléphone = chiffrement le plus rapide.
         val ciphers = "aes128-gcm@openssh.com,aes128-ctr,aes256-gcm@openssh.com,aes256-ctr,chacha20-poly1305@openssh.com"
         s.setConfig("cipher.s2c", ciphers)
@@ -115,7 +143,7 @@ class PayloadProxy(
         // Tampons plus grands = meilleur débit en téléchargement / streaming.
         try { raw.receiveBufferSize = 2 * 1024 * 1024 } catch (_: Throwable) {}
         try { raw.sendBufferSize = 512 * 1024 } catch (_: Throwable) {}
-        raw.connect(InetSocketAddress(connectHost, connectPort), 12000)
+        raw.connect(InetSocketAddress(HostResolver.resolve(connectHost), connectPort), 12000)
         var sock: Socket = raw
         if (tls) {
             val tm = arrayOf<TrustManager>(object : X509TrustManager {
