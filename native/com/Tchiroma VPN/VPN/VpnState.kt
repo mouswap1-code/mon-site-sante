@@ -50,22 +50,12 @@ object VpnState {
         save()
     }
 
-    @Volatile private var lastBody: String = ""
-    @Volatile private var lastWrite: Long = 0
-
-    /**
-     * Écrit l'état (appelé par le service, à chaque changement et chaque seconde).
-     *
-     * Quand rien ne bouge (tunnel connecté mais inutilisé), on n'écrit plus que
-     * toutes les 2 s : le fichier sert alors de simple signal de vie. Cela évite
-     * une écriture disque inutile par seconde, donc moins de réveils du
-     * téléphone et plus de ressources pour le trafic.
-     */
+    /** Écrit l'état (appelé par le service, à chaque changement et chaque seconde). */
     @Synchronized
     fun save() {
         if (muted) return
         val f = file ?: return
-        val now = System.currentTimeMillis()
+        heartbeat = System.currentTimeMillis()
         try {
             val j = JSONObject()
                 .put("phase", phase)
@@ -75,13 +65,8 @@ object VpnState {
                 .put("rx", rx)
                 .put("serverId", serverId ?: JSONObject.NULL)
                 .put("startedAt", startedAt)
+                .put("ts", heartbeat)
                 .put("reconnecting", reconnecting)
-            val body = j.toString()
-            if (body == lastBody && now - lastWrite < 2000) return
-            lastBody = body
-            lastWrite = now
-            heartbeat = now
-            j.put("ts", heartbeat)
             val tmp = File(f.path + ".tmp")
             tmp.writeText(j.toString())
             if (!tmp.renameTo(f)) f.writeText(j.toString())
