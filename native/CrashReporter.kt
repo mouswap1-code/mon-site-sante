@@ -39,9 +39,6 @@ object CrashReporter {
 
     fun hevLog(): File? = dir?.let { File(it, "hev.log") }
 
-    /** Journal du moteur Xray (diagnostic des configs V2Ray). */
-    fun xrayLog(): File? = dir?.let { File(it, XrayRunner.LOG_FILE) }
-
     /** Retourne (une seule fois) le rapport du dernier arrêt anormal, ou null. */
     fun takeReport(): String? {
         val d = dir ?: return null
@@ -62,8 +59,6 @@ object CrashReporter {
             if (r != null) {
                 val log = File(d, "hev.log")
                 if (log.exists() && log.length() > 0) r += "\n--- tun2socks ---\n" + log.readText().takeLast(1200)
-                val xl = File(d, XrayRunner.LOG_FILE)
-                if (xl.exists() && xl.length() > 0) r += "\n--- Xray ---\n" + xl.readText().takeLast(1200)
             }
         } catch (_: Throwable) {}
         try { crash.delete(); st.delete() } catch (_: Throwable) {}
