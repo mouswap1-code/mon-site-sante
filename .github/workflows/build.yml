@@ -42,6 +42,24 @@ jobs:
             case "$NAME" in [0-9]*|"") NAME="app_$NAME";; esac
             flutter create --platforms=android --project-name "$NAME" .
           fi
+      - name: Construire le moteur Xray/V2Ray (libv2ray.aar)
+        run: |
+          mkdir -p android/app/libs
+          # Si la construction echoue, on continue : l'APK marchera sans V2Ray (XrayRunner est charge par reflexion).
+          (
+            set -e
+            W="$RUNNER_TEMP/xraylib"
+            rm -rf "$W"
+            git clone --depth 1 https://github.com/2dust/AndroidLibXrayLite "$W"
+            cd "$W"
+            go install golang.org/x/mobile/cmd/gomobile@latest
+            export PATH="$PATH:$(go env GOPATH)/bin"
+            gomobile init
+            go get golang.org/x/mobile/bind golang.org/x/mobile/cmd/gomobile || true
+            go mod tidy -v
+            gomobile bind -v -target=android/arm,android/arm64 -androidapi 24 -trimpath -ldflags='-s -w -buildid= -checklinkname=0' -o "$GITHUB_WORKSPACE/android/app/libs/libv2ray.aar" ./
+          ) || { echo "::warning::libv2ray.aar non construite : le protocole V2Ray sera absent de cet APK"; rm -f android/app/libs/libv2ray.aar; }
+          ls -lh android/app/libs/ || true
       - name: Integrer le moteur VPN natif (sources Kotlin, manifest, gradle)
         run: |
           set -e
@@ -54,10 +72,8 @@ jobs:
           sed "s/__PKG__/$PKG/" native/MainActivity.kt.tpl > "$DEST/MainActivity.kt"
           find native -name '*.kt' -exec cp {} android/app/src/main/kotlin/com/tchiroma/vpn/ \;
           mkdir -p android/app/libs
-          # Moteur Xray/V2Ray retire : la bibliotheque libv2ray.aar n'est plus telechargee.
-          # Pour le remettre plus tard, remettre XrayRunner.kt + la branche "xray" dans
-          # TchiromaVpnService.kt, puis decommenter la ligne ci-dessous.
-          # curl -fL --retry 3 -o android/app/libs/libv2ray.aar https://github.com/2dust/AndroidLibXrayLite/releases/latest/download/libv2ray.aar || { echo "libv2ray.aar indisponible"; rm -f android/app/libs/libv2ray.aar; }
+          # Moteur Xray/V2Ray : libv2ray.aar est construite par l'etape precedente
+          # (android/app/libs/libv2ray.aar). Si elle manque, l'APK reste valide (SSH...) sans V2Ray.
           python3 - <<'PY2'
           import re, os
           m = "android/app/src/main/AndroidManifest.xml"
