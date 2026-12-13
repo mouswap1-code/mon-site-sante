@@ -54,7 +54,10 @@ jobs:
           sed "s/__PKG__/$PKG/" native/MainActivity.kt.tpl > "$DEST/MainActivity.kt"
           find native -name '*.kt' -exec cp {} android/app/src/main/kotlin/com/tchiroma/vpn/ \;
           mkdir -p android/app/libs
-          curl -fL --retry 3 -o android/app/libs/libv2ray.aar https://github.com/2dust/AndroidLibXrayLite/releases/latest/download/libv2ray.aar || { echo "libv2ray.aar indisponible : Xray desactive"; rm -f android/app/libs/libv2ray.aar; }
+          # Moteur Xray/V2Ray retire : la bibliotheque libv2ray.aar n'est plus telechargee.
+          # Pour le remettre plus tard, remettre XrayRunner.kt + la branche "xray" dans
+          # TchiromaVpnService.kt, puis decommenter la ligne ci-dessous.
+          # curl -fL --retry 3 -o android/app/libs/libv2ray.aar https://github.com/2dust/AndroidLibXrayLite/releases/latest/download/libv2ray.aar || { echo "libv2ray.aar indisponible"; rm -f android/app/libs/libv2ray.aar; }
           python3 - <<'PY2'
           import re, os
           m = "android/app/src/main/AndroidManifest.xml"
