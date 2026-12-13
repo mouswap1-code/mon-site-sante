@@ -40,6 +40,7 @@ class TchiromaVpnService : VpnService() {
     private var tun: ParcelFileDescriptor? = null
     private var ssh: SshTunnel? = null
     private var socks: Socks5Server? = null
+    private var xray: XrayRunner? = null
     private var hevStarted = false
 
     // Numéro de la tentative en cours : une ancienne tentative s'arrête d'elle-même.
@@ -122,6 +123,14 @@ class TchiromaVpnService : VpnService() {
                     val s = Socks5Server(t, SOCKS_PORT)
                     socks = s
                     s.start()
+                }
+                "xray" -> {
+                    CrashReporter.step("démarrage du moteur V2Ray (Xray)")
+                    val x = XrayRunner(applicationContext)
+                    xray = x
+                    // Le panel envoie la config soit en texte JSON, soit en objet JSON
+                    val raw = j.opt("xray")?.toString() ?: ""
+                    x.start(raw, SOCKS_PORT)
                 }
                 else -> throw IllegalStateException("Protocole non pris en charge.")
             }
@@ -235,6 +244,11 @@ class TchiromaVpnService : VpnService() {
             if (expiresAtMs > 0 && System.currentTimeMillis() >= expiresAtMs) {
                 try { File(filesDir, CFG_FILE).delete() } catch (_: Throwable) {}
                 fail("L'accès à ce serveur a expiré. Tunnel fermé.", my)
+                return
+            }
+            val x = xray
+            if (x != null && !x.isAlive) {
+                fail("Le moteur V2Ray s'est arrêté. Vérifiez la configuration du serveur.", my)
                 return
             }
             val t = ssh
@@ -389,6 +403,8 @@ class TchiromaVpnService : VpnService() {
         socks = null
         try { ssh?.close() } catch (_: Throwable) {}
         ssh = null
+        try { xray?.stop() } catch (_: Throwable) {}
+        xray = null
     }
 
     override fun onRevoke() {
