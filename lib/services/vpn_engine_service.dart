@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/vpn_models.dart';
 import 'security_service.dart';
+import 'singbox_config.dart';
 import 'supabase_service.dart';
 import 'trusted_clock.dart';
 
@@ -377,6 +378,12 @@ class VpnEngineService extends ChangeNotifier {
         return _hysteriaConfig(server);
       case 'udp':
         return _udpConfig(server);
+      case 'singbox':
+        try {
+          return const JsonEncoder.withIndent('  ').convert(SingBoxConfig.outboundFor(server));
+        } catch (e) {
+          return '# sing-box : $e';
+        }
     }
     return _sshProfile(server);
   }
@@ -889,7 +896,15 @@ class VpnEngineService extends ChangeNotifier {
 
       _generatedConfig = generateServerConfig(server);
 
-      final native = _nativeConfig(server);
+      final Map<String, dynamic>? native;
+      try {
+        native = _nativeConfig(server);
+      } on PlatformException catch (e) {
+        _status = VpnTunnelStatus.error;
+        _errorMessage = 'Configuration du serveur refusée : ${e.message}';
+        notifyListeners();
+        return;
+      }
       if (native == null) {
         _status = VpnTunnelStatus.error;
         _errorMessage =
@@ -1100,8 +1115,22 @@ class VpnEngineService extends ChangeNotifier {
   Map<String, dynamic>? _nativeConfig(VpnServer s) {
     final p = s.protocol;
 
-    if (p == 'v2ray') {
-      return {'engine': 'xray', 'xray': _v2rayConfig(s)};
+    // ---- Moteur sing-box : V2Ray (VLESS/VMess/Trojan/SS), Hysteria, UDP, sing-box ----
+    if (p == 'v2ray' || p == 'hysteria' || p == 'udp' || p == 'singbox') {
+      final xray = p == 'v2ray' ? _v2rayConfig(s) : '';
+      try {
+        final ob = SingBoxConfig.outboundFor(s, xrayFallbackJson: xray);
+        return {
+          'engine': 'singbox',
+          'singbox': jsonEncode(ob),
+          // Si sing-box manque dans l'APK ou refuse la config : Xray prend le relais.
+          if (xray.isNotEmpty) 'xray': xray,
+        };
+      } catch (e) {
+        // Option que sing-box ne gère pas (xhttp, kcp...) : on garde Xray pour V2Ray.
+        if (xray.isNotEmpty) return {'engine': 'xray', 'xray': xray};
+        throw PlatformException(code: 'CONFIG', message: e.toString());
+      }
     }
 
     String connectHost = s.serverIp;
@@ -1213,7 +1242,8 @@ class VpnEngineService extends ChangeNotifier {
   void _maybeAutoReconnect(String reason) {
     final r = reason.toLowerCase();
     final network = r.contains('ssh perdue') || r.contains('délai') || r.contains('coupée') ||
-        r.contains('s\'est arrêté') || r.contains('xray') || r.contains('reset') || r.contains('timeout');
+        r.contains('s\'est arrêté') || r.contains('xray') || r.contains('sing-box') ||
+        r.contains('reset') || r.contains('timeout');
     if (!network || _userStopped || _session == null || _selectedServer == null) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     _autoRetries.removeWhere((t) => now - t > 10 * 60 * 1000);
