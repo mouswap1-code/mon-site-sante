@@ -40,7 +40,6 @@ class TchiromaVpnService : VpnService() {
     private var tun: ParcelFileDescriptor? = null
     private var ssh: SshTunnel? = null
     private var socks: Socks5Server? = null
-    private var xray: XrayRunner? = null
     private var hevStarted = false
 
     // Numéro de la tentative en cours : une ancienne tentative s'arrête d'elle-même.
@@ -123,12 +122,6 @@ class TchiromaVpnService : VpnService() {
                     val s = Socks5Server(t, SOCKS_PORT)
                     socks = s
                     s.start()
-                }
-                "xray" -> {
-                    CrashReporter.step("démarrage du moteur Xray")
-                    val x = XrayRunner(this)
-                    xray = x
-                    x.start(j.getString("xray"))
                 }
                 else -> throw IllegalStateException("Protocole non pris en charge.")
             }
@@ -249,7 +242,6 @@ class TchiromaVpnService : VpnService() {
                 // Reconnexion automatique sans couper le VPN.
                 if (!reconnectSsh(t, my)) { fail("Connexion SSH perdue (reconnexion impossible).", my); return }
             }
-            if (xray != null && xray?.isRunning == false) { fail("Le moteur Xray s'est arrêté.", my); return }
         }
     }
 
@@ -397,8 +389,6 @@ class TchiromaVpnService : VpnService() {
         socks = null
         try { ssh?.close() } catch (_: Throwable) {}
         ssh = null
-        try { xray?.stop() } catch (_: Throwable) {}
-        xray = null
     }
 
     override fun onRevoke() {
