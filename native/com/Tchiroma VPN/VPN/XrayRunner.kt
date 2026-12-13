@@ -28,6 +28,61 @@ class XrayRunner(private val ctx: Context) {
         fun available(): Boolean =
             try { Class.forName("libv2ray.Libv2ray"); true } catch (_: Throwable) { false }
 
+        /** Plages privées : remplace « geoip:private » (qui demande geoip.dat, absent de l'appli). */
+        private val PRIVATE_CIDRS = listOf(
+            "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+            "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7", "fe80::/10"
+        )
+
+        /**
+         * L'appli n'embarque pas geoip.dat / geosite.dat : une config du panel qui
+         * les cite (ex. « geoip:private ») ferait échouer Xray au démarrage.
+         * « geoip:private » devient une liste de plages ; les autres références
+         * geoip: / geosite: sont retirées, et une règle devenue vide est supprimée.
+         */
+        private fun sanitizeGeo(root: JSONObject) {
+            val routing = root.optJSONObject("routing")
+            val rules = routing?.optJSONArray("rules")
+            if (rules != null) {
+                val kept = JSONArray()
+                for (i in 0 until rules.length()) {
+                    val rule = rules.optJSONObject(i) ?: continue
+                    cleanList(rule, "ip", expandPrivate = true)
+                    cleanList(rule, "source", expandPrivate = true)
+                    cleanList(rule, "domain", expandPrivate = false)
+                    val hasCondition = listOf(
+                        "ip", "source", "domain", "port", "sourcePort", "network",
+                        "protocol", "inboundTag", "user", "attrs", "localIP", "localPort", "vlessRoute"
+                    ).any { rule.has(it) }
+                    if (hasCondition) kept.put(rule)
+                }
+                routing.put("rules", kept)
+            }
+            // Serveurs DNS : retire les domaines geosite:/geoip:
+            val servers = root.optJSONObject("dns")?.optJSONArray("servers")
+            if (servers != null) {
+                for (i in 0 until servers.length()) {
+                    val s = servers.optJSONObject(i) ?: continue
+                    cleanList(s, "domains", expandPrivate = false)
+                    cleanList(s, "expectIPs", expandPrivate = false)
+                }
+            }
+        }
+
+        private fun cleanList(obj: JSONObject, key: String, expandPrivate: Boolean) {
+            val arr = obj.optJSONArray(key) ?: return
+            val out = JSONArray()
+            for (i in 0 until arr.length()) {
+                val v = arr.optString(i)
+                when {
+                    v.equals("geoip:private", true) -> if (expandPrivate) PRIVATE_CIDRS.forEach { out.put(it) }
+                    v.startsWith("geoip:", true) || v.startsWith("geosite:", true) || v.startsWith("ext:", true) -> {}
+                    else -> out.put(v)
+                }
+            }
+            if (out.length() == 0) obj.remove(key) else obj.put(key, out)
+        }
+
         /**
          * Garde les sorties (outbounds) du panel mais impose NOTRE entrée SOCKS
          * locale : le JSON du panel peut contenir une autre entrée (http, port
@@ -52,6 +107,7 @@ class XrayRunner(private val ctx: Context) {
                     JSONObject().put("enabled", true).put("destOverride", JSONArray().put("http").put("tls"))
                 )
             root.put("inbounds", JSONArray().put(inbound))
+            sanitizeGeo(root)
             // Pas de fichiers de journal du panel (chemins inexistants sur Android)
             root.put("log", JSONObject().put("loglevel", "warning"))
             return root.toString()
