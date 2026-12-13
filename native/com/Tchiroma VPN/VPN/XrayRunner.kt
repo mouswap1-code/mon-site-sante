@@ -106,6 +106,20 @@ class XrayRunner(private val ctx: Context) {
                     "sniffing",
                     JSONObject().put("enabled", true).put("destOverride", JSONArray().put("http").put("tls"))
                 )
+            // Les règles de routage du panel citent ses propres entrées (ex. « tun-inbound »,
+            // « socks-inbound ») : on y ajoute la nôtre pour qu'elles s'appliquent toujours.
+            val oldTags = HashSet<String>()
+            root.optJSONArray("inbounds")?.let { arr ->
+                for (i in 0 until arr.length()) arr.optJSONObject(i)?.optString("tag")?.takeIf { it.isNotEmpty() }?.let { oldTags.add(it) }
+            }
+            root.optJSONObject("routing")?.optJSONArray("rules")?.let { rules ->
+                for (i in 0 until rules.length()) {
+                    val tags = rules.optJSONObject(i)?.optJSONArray("inboundTag") ?: continue
+                    var hit = false
+                    for (k in 0 until tags.length()) if (tags.optString(k) in oldTags) hit = true
+                    if (hit) tags.put("kamer-socks-in")
+                }
+            }
             root.put("inbounds", JSONArray().put(inbound))
             sanitizeGeo(root)
             // Pas de fichiers de journal du panel (chemins inexistants sur Android)
