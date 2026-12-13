@@ -370,7 +370,10 @@ class VpnServer {
         return 'websocket';
       case 'RT':
         return 'request';
+      case 'SB':
+        return 'singbox';
     }
+    if (t.contains('SING')) return 'singbox';
     if (t.contains('V2RAY') ||
         t.contains('XRAY') ||
         t.contains('VLESS') ||
@@ -407,6 +410,8 @@ class VpnServer {
         return 'WebSocket';
       case 'request':
         return 'HTTP Request';
+      case 'singbox':
+        return _singboxLabel();
     }
     return type.toUpperCase();
   }
@@ -464,6 +469,53 @@ class VpnServer {
   String get hysteriaAuth => _str('hysteriaAuth');
   String get hysteriaSni => _str('hysteriaSNI', sni);
   String get hysteriaReceiveWindow => _str('hysteriaReceiveWindow');
+  String get hysteriaObfs => _str('hysteriaObfs');
+  String get hysteriaVersion => _str('hysteriaVersion', '2');
+
+  /// Type SB du panel : lien (vless://, hy2://...) ou JSON sing-box.
+  String get singboxConfig => _str('sbConfig');
+
+  /// Nom lisible du protocole d'un serveur sing-box (VLESS, Hysteria 2...).
+  String _singboxLabel() {
+    final c = singboxConfig.trim();
+    final i = c.indexOf('://');
+    String k = '';
+    if (i > 0) {
+      k = c.substring(0, i).toLowerCase();
+    } else {
+      final m = RegExp(r'"type"\s*:\s*"([a-z0-9]+)"').firstMatch(c);
+      k = m?.group(1) ?? '';
+    }
+    const names = {
+      'vless': 'VLESS', 'vmess': 'VMess', 'trojan': 'Trojan', 'ss': 'Shadowsocks',
+      'shadowsocks': 'Shadowsocks', 'hysteria2': 'Hysteria 2', 'hy2': 'Hysteria 2',
+      'hysteria': 'Hysteria', 'tuic': 'TUIC', 'anytls': 'AnyTLS', 'ssh': 'SSH',
+    };
+    return names[k] ?? 'sing-box';
+  }
+
+  String _singboxEndpoint() {
+    final c = singboxConfig.trim();
+    final i = c.indexOf('://');
+    if (i > 0) {
+      var b = c.substring(i + 3).split('#').first.split('?').first.split('/').first;
+      final at = b.lastIndexOf('@');
+      if (at >= 0) b = b.substring(at + 1);
+      if (!c.startsWith('vmess')) return b;
+    }
+    try {
+      final j = jsonDecode(c);
+      Map? o = j is Map ? j : null;
+      if (o != null && o['outbounds'] is List) {
+        o = (o['outbounds'] as List).whereType<Map>().firstWhere(
+              (x) => x['server'] != null,
+              orElse: () => const {},
+            );
+      }
+      if (o != null && o['server'] != null) return '${o['server']}:${o['server_port'] ?? ''}';
+    } catch (_) {}
+    return 'sing-box';
+  }
 
   String _v2rayEndpoint() {
     if (v2rayJson.isEmpty) return '$serverIp:$serverPort';
@@ -501,6 +553,8 @@ class VpnServer {
         return udpServer.isNotEmpty ? udpServer : '$serverIp:$serverPort';
       case 'v2ray':
         return _v2rayEndpoint();
+      case 'singbox':
+        return _singboxEndpoint();
     }
     return '$serverIp:$serverPort';
   }
