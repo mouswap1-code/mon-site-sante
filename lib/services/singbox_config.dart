@@ -432,6 +432,29 @@ class SingBoxConfig {
     }
     if (ob == null) throw const SingBoxConfigError('Aucun serveur V2Ray compatible dans la configuration.');
 
+    // Fonctions propres à Xray : la config est laissée à Xray, qui la lit telle quelle.
+    //  * dialerProxy / proxySettings : chaînage (ex. VLESS qui passe par un proxy HTTP
+    //    avec en-têtes X-iorg-bsid, Host...)
+    //  * fragment : découpage du ClientHello TLS
+    //  * mux Xray (différent du multiplex de sing-box)
+    final ssx = ob['streamSettings'];
+    final sock = ssx is Map ? ssx['sockopt'] : null;
+    if (sock is Map && (_s(sock['dialerProxy']).isNotEmpty || sock['fragment'] != null)) {
+      throw const SingBoxConfigError('Chaînage de proxy (dialerProxy) : config laissée à Xray.');
+    }
+    if (ob['proxySettings'] is Map) {
+      throw const SingBoxConfigError('Chaînage de proxy (proxySettings) : config laissée à Xray.');
+    }
+    final mux = ob['mux'];
+    if (mux is Map && mux['enabled'] == true) {
+      throw const SingBoxConfigError('Mux Xray : config laissée à Xray.');
+    }
+    for (final o in outs) {
+      if (o is Map && o['settings'] is Map && (o['settings'] as Map)['fragment'] != null) {
+        throw const SingBoxConfigError('Fragment Xray : config laissée à Xray.');
+      }
+    }
+
     final proto = ob['protocol'] as String;
     final st = (ob['settings'] is Map) ? ob['settings'] as Map : const {};
     Map srv = st;
