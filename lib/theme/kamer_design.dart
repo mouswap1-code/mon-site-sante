@@ -90,6 +90,7 @@ class Kv {
       case 'v2ray':
       case 'hysteria':
       case 'udp':
+      case 'singbox':
         return orange;
       default:
         return goldText;
