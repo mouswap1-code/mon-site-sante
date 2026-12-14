@@ -949,3 +949,146 @@ String freeRenewText(DateTime? resetsAt) {
   if (isTomorrow) return 'Renouvellement demain à $hh.';
   return 'Renouvellement le ${r.day.toString().padLeft(2, '0')}/${r.month.toString().padLeft(2, '0')} à $hh.';
 }
+
+// ---------------------------------------------------------------------
+// Paiement dans l'appli
+// ---------------------------------------------------------------------
+
+class PayPlan {
+  final int id;
+  final String nom;
+  final String description;
+  final int prix;
+  final double? quotaGo; // null = illimité
+  final int jours;
+  final List<String> servers;
+
+  const PayPlan({
+    required this.id,
+    required this.nom,
+    required this.description,
+    required this.prix,
+    required this.quotaGo,
+    required this.jours,
+    required this.servers,
+  });
+
+  factory PayPlan.fromJson(Map<String, dynamic> j) => PayPlan(
+        id: int.tryParse('${j['id']}') ?? 0,
+        nom: (j['nom'] ?? '').toString(),
+        description: (j['description'] ?? '').toString(),
+        prix: int.tryParse('${j['prix']}') ?? 0,
+        quotaGo: j['quota_go'] == null ? null : double.tryParse('${j['quota_go']}'),
+        jours: int.tryParse('${j['jours']}') ?? 30,
+        servers: (j['servers'] is List) ? (j['servers'] as List).map((e) => e.toString()).toList() : const [],
+      );
+
+  String get quotaLabel {
+    final q = quotaGo;
+    if (q == null || q <= 0) return 'Illimité';
+    if (q < 1) return '${(q * 1024).round()} Mo';
+    return '${q % 1 == 0 ? q.toStringAsFixed(0) : q.toStringAsFixed(1).replaceAll('.', ',')} Go';
+  }
+
+  String get daysLabel => jours == 1 ? '1 jour' : '$jours jours';
+
+  String get priceLabel {
+    final s = prix.toString();
+    final b = StringBuffer();
+    for (var i = 0; i < s.length; i++) {
+      if (i > 0 && (s.length - i) % 3 == 0) b.write(' ');
+      b.write(s[i]);
+    }
+    return '$b F';
+  }
+}
+
+class PayCatalog {
+  final bool enabled;
+  final bool om;
+  final bool momo;
+  final List<PayPlan> plans;
+
+  const PayCatalog({required this.enabled, required this.om, required this.momo, required this.plans});
+
+  factory PayCatalog.fromJson(Map<String, dynamic> j) => PayCatalog(
+        enabled: j['enabled'] == true,
+        om: j['om'] == true,
+        momo: j['momo'] == true,
+        plans: (j['plans'] is List)
+            ? (j['plans'] as List)
+                .whereType<Map>()
+                .map((e) => PayPlan.fromJson(Map<String, dynamic>.from(e)))
+                .toList()
+            : const [],
+      );
+}
+
+class PayOrder {
+  final String ref;
+  final int prix;
+  final String operator; // om | momo
+  final String ussd;
+  final int minutes;
+  final bool recharge;
+  final String planName;
+  final int createdAtMs;
+
+  const PayOrder({
+    required this.ref,
+    required this.prix,
+    required this.operator,
+    required this.ussd,
+    required this.minutes,
+    required this.recharge,
+    this.planName = '',
+    this.createdAtMs = 0,
+  });
+
+  factory PayOrder.fromJson(Map<String, dynamic> j) => PayOrder(
+        ref: (j['ref'] ?? '').toString(),
+        prix: int.tryParse('${j['prix']}') ?? 0,
+        operator: (j['operator'] ?? 'om').toString(),
+        ussd: (j['ussd'] ?? '').toString(),
+        minutes: int.tryParse('${j['minutes']}') ?? 30,
+        recharge: j['recharge'] == true,
+        planName: (j['plan_name'] ?? '').toString(),
+        createdAtMs: int.tryParse('${j['created_at_ms']}') ?? DateTime.now().millisecondsSinceEpoch,
+      );
+
+  PayOrder withPlanName(String name) => PayOrder(
+        ref: ref, prix: prix, operator: operator, ussd: ussd, minutes: minutes,
+        recharge: recharge, planName: name, createdAtMs: createdAtMs,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'ref': ref,
+        'prix': prix,
+        'operator': operator,
+        'ussd': ussd,
+        'minutes': minutes,
+        'recharge': recharge,
+        'plan_name': planName,
+        'created_at_ms': createdAtMs,
+      };
+
+  bool get isExpiredLocally =>
+      DateTime.now().millisecondsSinceEpoch - createdAtMs > (minutes + 5) * 60 * 1000;
+}
+
+class PayStatus {
+  final String status; // pending | paid | expired | cancelled | unknown
+  final bool isNew;
+  final String? code;
+
+  const PayStatus({required this.status, required this.isNew, this.code});
+
+  factory PayStatus.fromJson(Map<String, dynamic> j) => PayStatus(
+        status: (j['status'] ?? 'unknown').toString(),
+        isNew: j['is_new'] == true,
+        code: j['code']?.toString(),
+      );
+
+  bool get isPaid => status == 'paid';
+  bool get isFinal => status != 'pending';
+}
