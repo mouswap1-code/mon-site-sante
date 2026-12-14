@@ -9,7 +9,7 @@ class AppInfo {
   static const String version = '1.0.0';
 
   static const String whatsappUrl =
-      'https://chat.whatsapp.com/E3cCq5lOFD1Hfjorf4GW5n?s=cl&p=a&iam=2';
+      'https://whatsapp.com/channel/0029Vb9uwwJ4o7qQ86ers043';
   static const String telegramUrl = 'https://t.me/moustvpn';
 
   static const MethodChannel _channel = MethodChannel('com.tchiroma.vpn/engine');
