@@ -470,7 +470,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                   _section('Aide et contact', [
                     _action(
                       Icons.chat_rounded,
-                      'Groupe WhatsApp',
+                      'Chaîne WhatsApp',
                       () => AppInfo.openLink(context, AppInfo.whatsappUrl),
                       color: whatsappGreen,
                       hint: 'Acheter un code, assistance, nouveautés',

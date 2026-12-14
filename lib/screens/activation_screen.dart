@@ -460,7 +460,7 @@ class _ActivationScreenState extends State<ActivationScreen> {
                   ),
                   const SizedBox(height: 22),
                   const Text(
-                    'Besoin d\'un code ? Rejoignez notre groupe WhatsApp ou Telegram.',
+                    'Besoin d\'un code ? Rejoignez notre chaîne WhatsApp ou Telegram.',
                     textAlign: TextAlign.center,
                     style: TextStyle(
                       fontSize: 12.5,
