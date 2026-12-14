@@ -419,40 +419,68 @@ class SingBoxConfig {
   // Conversion JSON Xray / V2Ray -> sing-box
   // ---------------------------------------------------------------------
 
-  static Map<String, dynamic> fromXray(Map<String, dynamic> root) {
+  /// Tag du proxy par lequel passe un outbound Xray (dialerProxy / proxySettings).
+  static String _chainTag(Map o) {
+    final ssx = o['streamSettings'];
+    final sock = ssx is Map ? ssx['sockopt'] : null;
+    if (sock is Map && _s(sock['dialerProxy']).isNotEmpty) return _s(sock['dialerProxy']);
+    final ps = o['proxySettings'];
+    if (ps is Map && _s(ps['tag']).isNotEmpty) return _s(ps['tag']);
+    return '';
+  }
+
+  static Map<String, dynamic> fromXray(Map<String, dynamic> root, {Map? only, int depth = 0}) {
     final outs = root['outbounds'];
     if (outs is! List) throw const SingBoxConfigError('Configuration V2Ray sans serveur.');
     const known = {'vless', 'vmess', 'trojan', 'shadowsocks', 'socks', 'http'};
-    Map? ob;
-    for (final o in outs) {
-      if (o is Map && known.contains(o['protocol'])) {
-        ob = o;
-        break;
+    // Serveur principal : le premier serveur connu qui n'est pas lui-même
+    // le proxy intermédiaire d'un autre (chaînage).
+    final used = {for (final o in outs) if (o is Map) _chainTag(o)}..remove('');
+    Map? ob = only;
+    if (ob == null) {
+      for (final o in outs) {
+        if (o is Map && known.contains(o['protocol']) && !used.contains(_s(o['tag']))) {
+          ob = o;
+          break;
+        }
+      }
+    }
+    if (ob == null) {
+      for (final o in outs) {
+        if (o is Map && known.contains(o['protocol'])) {
+          ob = o;
+          break;
+        }
       }
     }
     if (ob == null) throw const SingBoxConfigError('Aucun serveur V2Ray compatible dans la configuration.');
 
-    // Fonctions propres à Xray : la config est laissée à Xray, qui la lit telle quelle.
-    //  * dialerProxy / proxySettings : chaînage (ex. VLESS qui passe par un proxy HTTP
-    //    avec en-têtes X-iorg-bsid, Host...)
-    //  * fragment : découpage du ClientHello TLS
-    //  * mux Xray (différent du multiplex de sing-box)
+    // Chaînage (dialerProxy / proxySettings) : le serveur passe par un autre
+    // proxy (ex. VLESS via un proxy HTTP opérateur). sing-box le fait avec
+    // « detour » : le proxy intermédiaire est joint dans « _chain ».
+    Map<String, dynamic>? chain;
+    final ct = _chainTag(ob);
+    if (ct.isNotEmpty) {
+      if (depth > 0) throw const SingBoxConfigError('Chaînage sur plusieurs niveaux non pris en charge.');
+      Map? hop;
+      for (final o in outs) {
+        if (o is Map && _s(o['tag']) == ct) {
+          hop = o;
+          break;
+        }
+      }
+      if (hop == null || !known.contains(hop['protocol'])) {
+        throw SingBoxConfigError('Proxy intermédiaire « $ct » introuvable ou non pris en charge.');
+      }
+      chain = fromXray(root, only: hop, depth: depth + 1);
+    }
+    // Mux Xray : ignoré (le serveur accepte aussi les connexions sans mux).
+    // Fragment Xray : remplacé par le découpage TLS de sing-box.
     final ssx = ob['streamSettings'];
     final sock = ssx is Map ? ssx['sockopt'] : null;
-    if (sock is Map && (_s(sock['dialerProxy']).isNotEmpty || sock['fragment'] != null)) {
-      throw const SingBoxConfigError('Chaînage de proxy (dialerProxy) : config laissée à Xray.');
-    }
-    if (ob['proxySettings'] is Map) {
-      throw const SingBoxConfigError('Chaînage de proxy (proxySettings) : config laissée à Xray.');
-    }
-    final mux = ob['mux'];
-    if (mux is Map && mux['enabled'] == true) {
-      throw const SingBoxConfigError('Mux Xray : config laissée à Xray.');
-    }
+    var fragment = sock is Map && sock['fragment'] != null;
     for (final o in outs) {
-      if (o is Map && o['settings'] is Map && (o['settings'] as Map)['fragment'] != null) {
-        throw const SingBoxConfigError('Fragment Xray : config laissée à Xray.');
-      }
+      if (o is Map && o['settings'] is Map && (o['settings'] as Map)['fragment'] != null) fragment = true;
     }
 
     final proto = ob['protocol'] as String;
@@ -502,6 +530,11 @@ class SingBoxConfig {
         o['type'] = proto;
         if (_s(user['user']).isNotEmpty) o['username'] = _s(user['user']);
         if (_s(user['pass']).isNotEmpty) o['password'] = _s(user['pass']);
+        // En-têtes du proxy HTTP (Host, X-Online-Host...)
+        final hh = st['headers'];
+        if (proto == 'http' && hh is Map && hh.isNotEmpty) {
+          o['headers'] = {for (final e in hh.entries) e.key.toString(): _s(e.value)};
+        }
         break;
     }
 
@@ -520,7 +553,10 @@ class SingBoxConfig {
       publicKey: _s(rS['publicKey']),
       shortId: _s(rS['shortId']),
     );
-    if (tls != null) o['tls'] = tls;
+    if (tls != null) {
+      if (fragment && security != 'reality') tls['fragment'] = true;
+      o['tls'] = tls;
+    }
 
     final network = _s(ss['network']);
     String path = '', h = '', service = '', headerType = '';
@@ -558,6 +594,7 @@ class SingBoxConfig {
     final tr = _transport(network: network, path: path, host: h, serviceName: service, headerType: headerType);
     if (tr != null) o['transport'] = tr;
     if (host.isEmpty) throw const SingBoxConfigError('Adresse du serveur V2Ray manquante.');
+    if (chain != null) o['_chain'] = chain;
     return o;
   }
 
@@ -613,7 +650,7 @@ class SingBoxConfig {
       case 'tcp':
       case 'raw':
         if (headerType == 'http') {
-          throw const SingBoxConfigError('TCP + en-tête HTTP (obfuscation Xray) non géré par sing-box.');
+          throw const SingBoxConfigError('Config « TCP + en-tête HTTP » non prise en charge par cette version de l\'appli. Utilisez une config WebSocket (ws) à la place.');
         }
         return null;
       case 'ws':

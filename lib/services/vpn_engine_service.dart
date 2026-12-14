@@ -1120,16 +1120,11 @@ class VpnEngineService extends ChangeNotifier {
       final xray = p == 'v2ray' ? _v2rayConfig(s) : '';
       try {
         final ob = SingBoxConfig.outboundFor(s, xrayFallbackJson: xray);
-        return {
-          'engine': 'singbox',
-          'singbox': jsonEncode(ob),
-          // Si sing-box manque dans l'APK ou refuse la config : Xray prend le relais.
-          if (xray.isNotEmpty) 'xray': xray,
-        };
+        // Un seul moteur dans l'appli : sing-box (Xray retiré pour alléger l'APK).
+        return {'engine': 'singbox', 'singbox': jsonEncode(ob)};
       } catch (e) {
-        // Option que sing-box ne gère pas (xhttp, kcp...) : on garde Xray pour V2Ray.
-        if (xray.isNotEmpty) return {'engine': 'xray', 'xray': xray};
-        throw PlatformException(code: 'CONFIG', message: e.toString());
+        final m = e is SingBoxConfigError ? e.message : e.toString();
+        throw PlatformException(code: 'CONFIG', message: 'Config du serveur non prise en charge : $m');
       }
     }
 
