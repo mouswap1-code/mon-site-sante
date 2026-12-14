@@ -8,6 +8,7 @@ import '../theme/kamer_design.dart';
 import '../theme/tchiroma_theme.dart';
 import '../widgets/social_buttons.dart';
 import 'qr_scan_screen.dart';
+import 'shop_screen.dart';
 
 class ActivationScreen extends StatefulWidget {
   final SupabaseService supabaseService;
@@ -38,6 +39,7 @@ class _ActivationScreenState extends State<ActivationScreen> {
     super.initState();
     _loadDeviceId();
     _loadFreeOffer();
+    _checkReferralLink();
   }
 
   /// Charge l'offre gratuite. La dernière offre connue s'affiche tout de suite,
@@ -189,6 +191,28 @@ class _ActivationScreenState extends State<ActivationScreen> {
     if (!mounted || value == null || value.trim().isEmpty) return;
     _codeController.text = SupabaseService.normalizeInput(value);
     await _submitCode();
+  }
+
+  /// Arrivé par le lien d'un revendeur : la boutique s'ouvre avec son code déjà rempli.
+  Future<void> _checkReferralLink() async {
+    await Future<void>.delayed(const Duration(milliseconds: 600));
+    if (!mounted) return;
+    final fromLink = await widget.supabaseService.referralFromLink();
+    if (!mounted || fromLink == null || _openedShopForRef) return;
+    _openedShopForRef = true;
+    await _openShop();
+  }
+
+  bool _openedShopForRef = false;
+
+  /// Achat d'un forfait dans l'appli (Orange Money / MoMo).
+  Future<void> _openShop() async {
+    final ok = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => ShopScreen(supabaseService: widget.supabaseService, vpnEngine: widget.vpnEngine),
+      ),
+    );
+    if (ok == true && mounted && widget.vpnEngine.session != null) widget.onActivated();
   }
 
   @override
@@ -359,6 +383,21 @@ class _ActivationScreenState extends State<ActivationScreen> {
                             style: OutlinedButton.styleFrom(
                               backgroundColor: Kv.buttonFill,
                               side: const BorderSide(color: Kv.buttonBorder),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        SizedBox(
+                          width: double.infinity,
+                          height: 48,
+                          child: OutlinedButton.icon(
+                            onPressed: _isLoading ? null : _openShop,
+                            icon: const Icon(Icons.shopping_cart_rounded, color: Kv.goldText, size: 22),
+                            label: Text('Acheter un forfait (Orange Money)', style: Kv.g(15, FontWeight.w700, color: Kv.goldText)),
+                            style: OutlinedButton.styleFrom(
+                              backgroundColor: Kv.buttonFill,
+                              side: const BorderSide(color: Kv.gold),
                               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
                             ),
                           ),
