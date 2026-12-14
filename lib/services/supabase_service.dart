@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
@@ -105,6 +106,12 @@ class SupabaseService {
     return cleaned.length > 160 ? '${cleaned.substring(0, 160)}...' : cleaned;
   }
 
+  /// Identifiant client du téléphone.
+  ///
+  /// Il est calculé à partir de l'identifiant Android, qui ne change pas quand on
+  /// désinstalle l'appli, qu'on efface ses données ou son cache (seulement après une
+  /// réinitialisation d'usine, ou si l'APK est signé avec une autre clé). Le même
+  /// téléphone retrouve donc toujours le même identifiant.
   Future<String> getOrCreateDeviceId() async {
     final prefs = await SharedPreferences.getInstance();
     final existing = prefs.getString(_prefDeviceId);
@@ -113,14 +120,50 @@ class SupabaseService {
     }
 
     const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    final rand = Random.secure();
-    final suffix = List.generate(
-      10,
-      (_) => chars[rand.nextInt(chars.length)],
-    ).join();
+    final hw = await _hardwareId();
+    String suffix;
+    if (hw != null) {
+      final digest = crypto.sha256.convert(utf8.encode('kamervpn-device|$hw')).bytes;
+      suffix = List.generate(10, (i) => chars[digest[i] % chars.length]).join();
+    } else {
+      final rand = Random.secure();
+      suffix = List.generate(10, (_) => chars[rand.nextInt(chars.length)]).join();
+    }
     final generated = 'TCH-DEV-$suffix';
     await prefs.setString(_prefDeviceId, generated);
     return generated;
+  }
+
+  /// Enregistre « identifiant Android -> identifiant client » sur le serveur
+  /// (appelé à chaque démarrage quand le client a une session).
+  Future<void> syncIdentity() async {
+    try {
+      final hw = await _hardwareId();
+      if (hw == null) return;
+      await _rpc('app_identity_sync', {
+        'p_hw_id': hw,
+        'p_device_id': await getOrCreateDeviceId(),
+        'p_update': true,
+      });
+    } catch (_) {}
+  }
+
+  /// Nouvelle installation (ou données effacées) : retrouve l'identifiant client
+  /// d'origine de ce téléphone et réactive son code s'il en avait un.
+  Future<ClientSession?> restoreIdentity() async {
+    final hw = await _hardwareId();
+    if (hw == null) return null;
+    final local = await getOrCreateDeviceId();
+    final r = await _rpc('app_identity_sync', {'p_hw_id': hw, 'p_device_id': local, 'p_update': false});
+    final dev = r['device_id']?.toString() ?? '';
+    if (dev.isNotEmpty && dev != local) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefDeviceId, dev);
+    }
+    final code = r['code']?.toString() ?? '';
+    if (code.isEmpty) return null;
+    // Activation normale : mêmes contrôles que si le client tapait son code.
+    return activateCode(code);
   }
 
   String? _deviceModel;
@@ -319,6 +362,12 @@ class SupabaseService {
     final deviceId = await getOrCreateDeviceId();
     final m = await _rpc('app_pay_status', {'p_ref': ref, 'p_device_id': deviceId});
     return PayStatus.fromJson(m);
+  }
+
+  /// Le client dit avoir payé : l'admin est prévenu (Telegram) et peut confirmer dans le panel.
+  Future<void> payClaim(String ref) async {
+    final deviceId = await getOrCreateDeviceId();
+    await _rpc('app_pay_claim', {'p_ref': ref, 'p_device_id': deviceId});
   }
 
   Future<String?> lastPayPhone() async {

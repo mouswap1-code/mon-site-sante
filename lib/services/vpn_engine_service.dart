@@ -1195,6 +1195,24 @@ class VpnEngineService extends ChangeNotifier {
     };
   }
 
+  /// Relance le tunnel sur le même serveur (ex. après un code USSD Orange Money :
+  /// pendant l'appel, le réseau mobile coupe les données et le tunnel meurt).
+  Future<void> restartTunnel() async {
+    if (_status != VpnTunnelStatus.connected || _selectedServer == null) return;
+    _reconnecting = true;
+    notifyListeners();
+    _statsTimer?.cancel();
+    _secTimer?.cancel();
+    try {
+      await _nativeChannel.invokeMethod<void>('stopVpn');
+    } catch (_) {}
+    _status = VpnTunnelStatus.disconnected;
+    // Laisse le service s'arrêter proprement avant de relancer
+    await Future<void>.delayed(const Duration(seconds: 3));
+    _reconnecting = false;
+    await connect();
+  }
+
   Future<void> disconnect() async {
     _userStopped = true; // pas de reconnexion automatique après un arrêt voulu
     if (_status == VpnTunnelStatus.disconnected) return;
