@@ -7,6 +7,7 @@ import 'screens/activation_screen.dart';
 import 'screens/connection_screen.dart';
 import 'screens/profile_screen.dart';
 import 'screens/servers_screen.dart';
+import 'screens/shop_screen.dart';
 import 'models/vpn_models.dart';
 import 'screens/update_screen.dart';
 import 'services/app_center.dart';
@@ -15,6 +16,7 @@ import 'services/vpn_engine_service.dart';
 import 'theme/kamer_design.dart';
 import 'theme/tchiroma_theme.dart';
 import 'widgets/messages_ui.dart';
+import 'widgets/upsell_sheet.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -50,6 +52,9 @@ class _RootScreenState extends State<_RootScreen> with WidgetsBindingObserver {
   late final AppCenter _center = AppCenter(_supabase);
   Timer? _centerTimer;
   bool _showingPopup = false;
+
+  /// Code test / gratuit pour lequel la fenêtre « passez au payant » a déjà été montrée.
+  String? _upsellShownFor;
 
   _Stage _stage = _Stage.loading;
 
@@ -109,6 +114,7 @@ class _RootScreenState extends State<_RootScreen> with WidgetsBindingObserver {
     if (saved != null) {
       _engine.setSession(saved);
       setState(() => _stage = _Stage.servers);
+      _maybeUpsell();
       // Vérifie tout de suite auprès du panel (bloqué, supprimé, expiré...)
       _engine.syncNow();
       // Sauvegarde « téléphone -> identifiant client » pour une future réinstallation
@@ -136,12 +142,49 @@ class _RootScreenState extends State<_RootScreen> with WidgetsBindingObserver {
   /// Quand le panel retire l'accès (code supprimé, réinitialisé...),
   /// on revient à l'écran d'activation avec un message.
   void _onEngineChanged() {
+    _maybeUpsell();
     final message = _engine.takeRevokedMessage();
     if (message == null || !mounted) return;
     setState(() => _stage = _Stage.activation);
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(message), duration: const Duration(seconds: 6)),
     );
+  }
+
+  /// Code test ou gratuit épuisé / expiré : on propose d'acheter un forfait.
+  void _maybeUpsell() {
+    final s = _engine.session;
+    if (s == null || s.isDemo || !mounted) return;
+    if (_stage != _Stage.servers && _stage != _Stage.connection) return;
+    final code = s.code;
+    if (!code.isTest && !code.isFree) return;
+    final expired = code.isExpired || s.device.isExpired;
+    final allBlocked = s.servers.isNotEmpty && s.servers.every((x) => !s.quotaState(x.id).available);
+    final err = (_engine.errorMessage ?? '').toLowerCase();
+    final cut = err.contains('épuisé') || err.contains('expiré');
+    if (!expired && !allBlocked && !cut) return;
+    // Une fois par code et par jour (le gratuit se renouvelle chaque jour).
+    final now = DateTime.now();
+    final key = '${code.id}|${now.year}-${now.month}-${now.day}';
+    if (_upsellShownFor == key || _showingPopup) return;
+    _upsellShownFor = key;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _showUpsell(code.isTest, expired));
+  }
+
+  Future<void> _showUpsell(bool isTest, bool expired) async {
+    if (!mounted || _showingPopup) return;
+    _showingPopup = true;
+    bool buy;
+    try {
+      buy = await showUpsellSheet(context, isTest: isTest, expired: expired);
+    } finally {
+      _showingPopup = false;
+    }
+    if (!buy || !mounted) return;
+    final ok = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(builder: (_) => ShopScreen(supabaseService: _supabase, vpnEngine: _engine)),
+    );
+    if (ok == true && mounted && _engine.session != null) setState(() => _stage = _Stage.servers);
   }
 
   @override
