@@ -21,6 +21,7 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         CrashReporter.install(this)
         VpnState.init(this)
+        captureRef(intent)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.tchiroma.vpn/engine")
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -79,6 +80,24 @@ class MainActivity : FlutterActivity() {
                         result.success(m)
                     }
                     "lastCrash" -> result.success(CrashReporter.takeReport())
+                    "takeReferral" -> {
+                        result.success(pendingRef)
+                        pendingRef = null
+                    }
+                    "dialUssd" -> {
+                        // Paiement : compose le code USSD Orange Money / MoMo avec le montant.
+                        val code = call.argument<String>("code") ?: ""
+                        if (code.isBlank()) {
+                            result.error("USSD", "Code vide.", null)
+                        } else if (checkSelfPermission(android.Manifest.permission.CALL_PHONE) ==
+                            android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                            result.success(launchUssd(code, true))
+                        } else {
+                            pendingUssd = code
+                            pendingUssdResult = result
+                            requestPermissions(arrayOf(android.Manifest.permission.CALL_PHONE), reqCall)
+                        }
+                    }
                     "clock" -> {
                         // Chronomètre interne (non modifiable dans les réglages) + nombre de démarrages
                         val boot = try {
@@ -250,6 +269,58 @@ class MainActivity : FlutterActivity() {
     }
 
     @Deprecated("Deprecated in Java")
+    // Lien revendeur kamervpn://achat?r=CODE (gardé jusqu'à ce que l'appli le lise)
+    private var pendingRef: String? = null
+
+    private fun captureRef(i: Intent?) {
+        val d = i?.data ?: return
+        if (d.scheme == "kamervpn") {
+            val r = d.getQueryParameter("r")?.trim()?.uppercase()
+            if (!r.isNullOrEmpty() && Regex("^[A-Z0-9_-]{3,20}$").matches(r)) pendingRef = r
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureRef(intent)
+    }
+
+    private val reqCall = 7004
+    private var pendingUssd: String? = null
+    private var pendingUssdResult: MethodChannel.Result? = null
+
+    /** Lance le code : appel direct si autorisé, sinon le clavier s'ouvre avec le code déjà tapé. */
+    private fun launchUssd(code: String, direct: Boolean): String {
+        val uri = android.net.Uri.parse("tel:" + android.net.Uri.encode(code))
+        if (direct) {
+            try {
+                startActivity(Intent(Intent.ACTION_CALL, uri))
+                return "call"
+            } catch (_: Exception) {}
+        }
+        return try {
+            startActivity(Intent(Intent.ACTION_DIAL, uri))
+            "dial"
+        } catch (_: Exception) {
+            "none"
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == reqCall) {
+            val code = pendingUssd
+            val res = pendingUssdResult
+            pendingUssd = null
+            pendingUssdResult = null
+            if (code != null && res != null) {
+                val ok = grantResults.isNotEmpty() && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
+                res.success(launchUssd(code, ok))
+            }
+        }
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == reqVpn) {
             val res = pendingResult
