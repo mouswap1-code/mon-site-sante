@@ -46,9 +46,27 @@ class SingBoxRunner(private val ctx: Context) {
                 throw IllegalStateException("Configuration sing-box sans serveur.")
             ob.put("tag", "proxy")
             ob.remove("detour")
+            // Chaînage (ancien « dialerProxy » de Xray) : le serveur est joint À TRAVERS
+            // un proxy intermédiaire (ex. proxy HTTP de l'opérateur). C'est ce proxy
+            // qui résout le nom du serveur ; on ne résout ici que le sien.
+            val chain = ob.optJSONObject("_chain")
+            ob.remove("_chain")
+            if (chain != null) {
+                if (chain.optString("type").isEmpty() || chain.optString("server").isEmpty())
+                    throw IllegalStateException("Proxy intermédiaire sans adresse.")
+                chain.put("tag", "chain")
+                chain.remove("detour")
+                chain.remove("_chain")
+                val ch = chain.optString("server").trim()
+                if (!isIp(ch)) {
+                    CrashReporter.step("résolution DNS du proxy intermédiaire")
+                    HostResolver.resolve(ch).hostAddress?.let { if (it.isNotEmpty()) chain.put("server", it) }
+                }
+                ob.put("detour", "chain")
+            }
 
             val host = ob.optString("server").trim()
-            if (!isIp(host)) {
+            if (chain == null && !isIp(host)) {
                 CrashReporter.step("résolution DNS du serveur")
                 val ip = HostResolver.resolve(host).hostAddress
                 if (!ip.isNullOrEmpty()) {
@@ -81,7 +99,8 @@ class SingBoxRunner(private val ctx: Context) {
             return JSONObject()
                 .put("log", JSONObject().put("level", "warn").put("timestamp", false))
                 .put("inbounds", JSONArray().put(inbound))
-                .put("outbounds", JSONArray().put(ob).put(JSONObject().put("type", "direct").put("tag", "direct")))
+                .put("outbounds", JSONArray().put(ob).also { if (chain != null) it.put(chain) }
+                    .put(JSONObject().put("type", "direct").put("tag", "direct")))
                 .put("route", JSONObject().put("rules", rules).put("final", "proxy"))
                 .toString()
         }
