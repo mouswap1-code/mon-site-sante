@@ -111,8 +111,22 @@ class _RootScreenState extends State<_RootScreen> with WidgetsBindingObserver {
       setState(() => _stage = _Stage.servers);
       // Vérifie tout de suite auprès du panel (bloqué, supprimé, expiré...)
       _engine.syncNow();
+      // Sauvegarde « téléphone -> identifiant client » pour une future réinstallation
+      unawaited(_supabase.syncIdentity());
     } else {
-      setState(() => _stage = _Stage.activation);
+      // Appli réinstallée ou données effacées : on retrouve l'identifiant et le code du client.
+      ClientSession? restored;
+      try {
+        restored = await _supabase.restoreIdentity().timeout(const Duration(seconds: 10));
+      } catch (_) {}
+      if (!mounted) return;
+      if (restored != null) {
+        _engine.setSession(restored);
+        setState(() => _stage = _Stage.servers);
+        _engine.syncNow();
+      } else {
+        setState(() => _stage = _Stage.activation);
+      }
     }
     // Mise à jour obligatoire + notifications : maintenant puis toutes les 15 min.
     unawaited(_center.refresh(kind: _kind));
