@@ -1,38 +1,75 @@
-# Paiement Orange Money dans l'appli KAMER VPN
+# KAMER VPN · Paiement, revendeurs et identifiant client (récapitulatif)
 
-## Comment ça marche
-1. Dans l'appli, le client choisit un forfait, entre son numéro Orange et appuie sur « Payer ».
-2. L'appli compose elle-même `#150*46*3848123*<prix>*2#`. Le client tape seulement son code secret.
-3. Orange t'envoie le SMS « Paiement reussi par … Reference de la transaction : … Montant net credite : … ».
-4. L'appli « SMS to URL Forwarder », installée sur ton téléphone marchand, envoie ce SMS à Supabase.
-5. Supabase retrouve la commande (même montant, puis le nom du client s'il y a plusieurs commandes) et crédite tout seul les Go et les jours :
-   - nouveau client : un code est créé et activé sur son téléphone ;
-   - client existant : les Go s'ajoutent et les jours sont prolongés.
+## Ce que fait le système
 
-## Installation (une seule fois)
-1. **Supabase** : SQL Editor > New query > colle `supabase_paiement.sql` > Run.
-2. **GitHub** : mets en ligne les fichiers modifiés, puis lance « Build APK ».
-3. **Panel** : remplace `index.html`, puis ouvre la page **Paiements** :
-   - ajoute tes forfaits (prix, Go, jours, serveurs) ;
-   - dans les réglages, vérifie le code USSD et mets ton numéro marchand, puis active le paiement ;
-   - copie les valeurs du bloc « Appli de transfert de SMS ».
-4. **Téléphone marchand** : installe « SMS to URL Forwarder » depuis F-Droid et crée une règle :
-   - Sender : `(?i)orange|momo|mtn`, avec « Sender is a regular expression » coché ;
-   - URL, Headers et Payload : copiés depuis le panel ;
-   - désactive l'économie de batterie pour cette appli et garde internet allumé.
-5. **Test** : achète le forfait le moins cher avec un autre numéro. Les Go doivent arriver en quelques secondes.
+### Client
+- **Acheter un forfait** (écran d'activation ou Profil) : il choisit un forfait et entre son numéro Orange. L'appli compose `#150*46*3848123*<prix>*2#`, et le client tape seulement son code secret.
+- Le SMS « Paiement reussi » d'Orange arrive sur le téléphone marchand. **Sms Forwarder** l'envoie à Supabase, qui crédite tout seul :
+  - **nouveau client** : un code est créé et activé sur son téléphone ;
+  - **client existant** : les Go s'ajoutent et les jours sont prolongés.
+- Si le VPN était connecté, il **se reconnecte tout seul** après le code de paiement.
+- **« J'ai payé »** : si le SMS d'Orange n'arrive pas dans les 30 s, l'admin est prévenu sur Telegram et confirme dans le panel.
+- **Paiement en retard** (téléphone marchand sans internet) : rien n'est perdu. Le paiement est crédité dès que le téléphone se reconnecte, grâce à l'heure réelle d'arrivée du SMS.
 
-## Sécurité
-- Les SMS qui ne viennent pas d'Orange ou de MoMo sont ignorés. Un SMS sans référence de transaction ne crédite jamais rien.
-- Chaque référence de transaction ne sert qu'une fois.
-- Si deux clients paient le même montant au même moment et que le nom ne suffit pas à les départager, le SMS va dans « SMS à vérifier » du panel. Tu choisis alors la bonne commande en un clic.
-- Utilise ce code marchand **uniquement** pour le VPN : tout paiement reçu dessus est relié à une commande.
+### Sécurité
+- Seuls les SMS des expéditeurs Orange ou MoMo, **avec une référence de transaction**, peuvent créditer.
+- Chaque référence ne sert qu'une fois.
+- **Vérification du solde** : « Nouveau solde » doit valoir l'ancien solde + le montant reçu. Sinon le SMS est classé « ⚠️ Suspect » et rien n'est crédité.
+- Le mot de passe SMS protège l'adresse qui reçoit les SMS. S'il a été vu par quelqu'un : Panel → Paiements → « Changer le mot de passe SMS », puis mets à jour Sms Forwarder.
+- Les tables de paiement sont fermées : tout passe par des fonctions qui vérifient qui demande.
 
-## Revendeurs (commission à vie)
-- **Panel > Paiements > Revendeurs > Ajouter** : choisis le compte du revendeur, son code (ex. `MOUST`), son gain par Go (ex. 50 F) et un pourcentage si tu veux, puis le seuil de versement (ex. 100 Go).
-- **Commission à vie** : un client amené par un revendeur (lien, QR code ou code tapé) lui reste attaché. Tous ses achats et toutes ses recharges lui rapportent sa commission, même s'il ne retape pas le code. Les clients que le revendeur a créés lui-même dans le panel lui rapportent aussi quand ils rechargent dans l'appli. Un autre revendeur ne peut pas les lui prendre.
-- **Forfait illimité** : renseigne « Go comptés au revendeur » (ex. 20) dans le forfait. Sinon, seul le pourcentage compte.
-- **Lien et QR code** : chaque revendeur les trouve dans sa page Paiements, avec un bouton « Partager sur WhatsApp ». Le lien ouvre l'appli avec la boutique et son code déjà remplis. Si l'appli n'est pas installée, le code est gardé et rempli tout seul après l'installation.
-- **Versement** : quand le revendeur a vendu le nombre de Go prévu (ex. 100 Go = 5 000 F), il appuie sur « Demander mon versement ». La demande apparaît chez toi. Tu envoies l'argent par OM ou MoMo au numéro indiqué, puis tu cliques « Payé » et tu colles la référence. Le revendeur voit « Reçu ».
-- **Versement automatique** : ce n'est pas possible avec un code marchand Orange, car il ne permet pas d'envoyer de l'argent depuis un programme. Ça deviendra possible avec un compte NotchPay ou Fapshi, qui ont une API de versement.
-- **Page du lien** : `r/index.html` dans le dépôt du panel, accessible à l'adresse `https://kamer.moustwap.eu.cc/r/?c=CODE`. Le lien de téléchargement de l'APK se change en haut du script de cette page (`DOWNLOAD_URL`).
+### Identifiant client permanent
+- Il est calculé à partir de l'identifiant Android. Il ne change pas quand le client désinstalle l'appli, efface ses données ou son cache, ou installe une nouvelle version. Il change seulement après une réinitialisation d'usine.
+- À la réinstallation, l'appli retrouve l'identifiant **et réactive le code** du client toute seule.
+- ⚠️ **Signe toujours l'APK avec la même clé** (Build APK avec signature activée, mêmes secrets GitHub). Avec une autre clé, l'identifiant change.
+
+### Revendeurs
+- Chaque revendeur a un **code** (ex. `MOUST`), un **lien** et un **QR code** (dans sa page Paiements).
+- **Commission à vie** : un client amené par un revendeur lui reste attaché. Tous ses achats et recharges lui rapportent, par défaut 50 F par Go vendu.
+- **Versement** : dès que le seuil est atteint (par défaut 100 Go), il appuie sur « Demander mon versement ». Tu reçois un message Telegram, tu envoies l'argent, puis tu cliques « Payé ».
+
+### Admin (Panel → Paiements)
+- 🔔 **Paiements à confirmer** : cases à cocher et « Valider la sélection » pour plusieurs commandes d'un coup.
+- **SMS à vérifier**, **Forfaits**, **Commandes**, **Revendeurs**, **Notifications Telegram**, **Réglages**.
+- Un clic sur le bouton d'une notification Telegram ouvre directement la commande à confirmer.
+
+## Installation
+
+### 1. Supabase (SQL Editor → New query → coller tout → Run), dans l'ordre
+`supabase_paiement_1.sql` → `_2` → `_3` → `_4` → `_5` → `_6` → `_7` → `_8`,
+puis `supabase_telegram_A_NE_PAS_METTRE_SUR_GITHUB.sql`. Ce dernier envoie un message de test sur Telegram.
+Tous ces fichiers peuvent être relancés sans risque.
+
+### 2. GitHub, dépôt de l'appli (puis Build APK avec signature)
+| Fichier | Action |
+|---|---|
+| `lib/screens/shop_screen.dart` | créer |
+| `lib/services/singbox_config.dart` | créer (sing-box) |
+| `native/com/Tchiroma VPN/VPN/SingBoxRunner.kt` | créer (sing-box) |
+| `lib/main.dart` | remplacer |
+| `lib/models/vpn_models.dart` | remplacer |
+| `lib/services/supabase_service.dart` | remplacer |
+| `lib/services/vpn_engine_service.dart` | remplacer |
+| `lib/screens/activation_screen.dart` | remplacer |
+| `lib/screens/profile_screen.dart` | remplacer |
+| `lib/theme/kamer_design.dart` | remplacer |
+| `native/MainActivity.kt.tpl` | remplacer |
+| `native/com/Tchiroma VPN/VPN/TchiromaVpnService.kt` | remplacer |
+| `native/com/Tchiroma VPN/VPN/XrayRunner.kt` | remplacer |
+| `.github/workflows/build.yml` | remplacer |
+
+### 3. GitHub, dépôt du panel
+| Fichier | Action |
+|---|---|
+| `index.html` | remplacer (le grand fichier, le panel) |
+| `r/index.html` | créer (la page du lien revendeur) |
+
+### 4. Téléphone marchand : Sms Forwarder (F-Droid)
+- Sender : `(?i)orange|momo|mtn`, avec « Sender is a regular expression » activé.
+- URL, Headers, Payload : à copier depuis Panel → Paiements. Le payload se termine par `"p_received":"%receivedStamp%"}`.
+- « Store failed messages for retry » activé, et batterie de l'appli sur « Aucune restriction ».
+
+### 5. Panel → Paiements
+- Forfaits : au moins un, avec ses serveurs cochés.
+- Réglages : code USSD, ton numéro marchand, « Paiement activé », « Vérifier le solde ».
+- Revendeurs : code, gain par Go et seuil de versement.
