@@ -10,6 +10,7 @@ import '../theme/kamer_design.dart';
 import '../theme/tchiroma_theme.dart';
 import '../widgets/quota_bar.dart';
 import '../widgets/social_buttons.dart';
+import 'shop_screen.dart';
 
 /// Profil du client : abonnement, appareil, changement de code, support, déconnexion.
 class ProfileScreen extends StatefulWidget {
@@ -450,6 +451,20 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     ),
                     _action(Icons.refresh_rounded, 'Actualiser mon compte', _refresh,
                         hint: 'Récupérer les dernières infos du serveur'),
+                  ]),
+
+                  _section('Abonnement', [
+                    _action(
+                      Icons.shopping_cart_rounded,
+                      'Acheter / recharger un forfait',
+                      () => Navigator.of(context).push<bool>(
+                        MaterialPageRoute(
+                          builder: (_) => ShopScreen(supabaseService: widget.supabaseService, vpnEngine: widget.vpnEngine),
+                        ),
+                      ),
+                      color: Kv.goldText,
+                      hint: 'Paiement Orange Money, Go ajoutés automatiquement',
+                    ),
                   ]),
 
                   _section('Aide et contact', [
