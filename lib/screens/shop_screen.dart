@@ -26,7 +26,7 @@ class ShopScreen extends StatefulWidget {
 
 enum _Step { loading, plans, waiting, done, error }
 
-class _ShopScreenState extends State<ShopScreen> {
+class _ShopScreenState extends State<ShopScreen> with WidgetsBindingObserver {
   SupabaseService get _api => widget.supabaseService;
 
   _Step _step = _Step.loading;
@@ -46,15 +46,49 @@ class _ShopScreenState extends State<ShopScreen> {
   int _secondsLeft = 0;
   bool _checking = false;
   String _doneMessage = '';
+  bool _late = false; // délai dépassé : on continue d'attendre la confirmation d'Orange
+  bool _claiming = false; // « J'ai payé » : on laisse 30 s au SMS d'Orange avant de prévenir le vendeur
+  bool _claimed = false;  // le vendeur a été prévenu
+
+  // Le VPN était connecté quand le code USSD a été lancé : pendant l'appel, le
+  // réseau mobile coupe les données, donc on relance le tunnel au retour dans l'appli.
+  bool _restartVpnOnResume = false;
+  bool _restarting = false;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _restartVpnOnResume && _step == _Step.waiting) {
+      _restartVpnOnResume = false;
+      _restartVpn();
+    }
+  }
+
+  Future<void> _restartVpn() async {
+    if (_restarting) return;
+    _restarting = true;
+    if (mounted) setState(() {});
+    try {
+      // Petit délai : le réseau mobile revient quelques secondes après la fin du code USSD
+      await Future<void>.delayed(const Duration(seconds: 2));
+      await widget.vpnEngine.restartTunnel();
+    } catch (_) {
+    } finally {
+      _restarting = false;
+      if (mounted) setState(() {});
+      unawaited(_check());
+    }
+  }
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _start();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _poll?.cancel();
     _tick?.cancel();
     _phone.dispose();
@@ -176,6 +210,9 @@ class _ShopScreenState extends State<ShopScreen> {
     });
     if (dial) _dial();
     _poll?.cancel();
+    _late = DateTime.now().millisecondsSinceEpoch > end;
+    _claimed = false;
+    _claiming = false;
     _poll = Timer.periodic(const Duration(seconds: 3), (_) => _check());
     _tick?.cancel();
     _tick = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -187,6 +224,7 @@ class _ShopScreenState extends State<ShopScreen> {
   Future<void> _dial() async {
     final o = _order;
     if (o == null) return;
+    if (widget.vpnEngine.isConnected) _restartVpnOnResume = true;
     try {
       await _api.dialUssd(o.ussd);
     } catch (_) {
@@ -207,6 +245,10 @@ class _ShopScreenState extends State<ShopScreen> {
       if (!mounted) return;
       if (st.isPaid) {
         await _onPaid(st);
+      } else if (st.status == 'expired') {
+        // Le téléphone qui reçoit les paiements a peut-être été sans internet :
+        // la confirmation peut arriver plus tard, le paiement sera alors crédité.
+        if (!_late) setState(() => _late = true);
       } else if (st.isFinal) {
         _poll?.cancel();
         _tick?.cancel();
@@ -249,6 +291,26 @@ class _ShopScreenState extends State<ShopScreen> {
     }
     if (!mounted) return;
     setState(() => _step = _Step.done);
+  }
+
+  /// « J'ai payé » : si la confirmation d'Orange n'arrive pas dans les 30 s,
+  /// le vendeur est prévenu et confirme lui-même la commande dans le panel.
+  Future<void> _iPaid() async {
+    final o = _order;
+    if (o == null || _claiming || _claimed) return;
+    setState(() => _claiming = true);
+    await _check();
+    for (var i = 0; i < 10 && mounted && _step == _Step.waiting; i++) {
+      await Future<void>.delayed(const Duration(seconds: 3));
+    }
+    if (!mounted || _step != _Step.waiting || _order?.ref != o.ref) return;
+    try {
+      await _api.payClaim(o.ref);
+      _claimed = true;
+    } catch (_) {
+      // Pas de réseau : le client pourra réappuyer
+    }
+    if (mounted) setState(() => _claiming = false);
   }
 
   Future<void> _cancelWaiting() async {
@@ -507,7 +569,17 @@ class _ShopScreenState extends State<ShopScreen> {
           ),
         ),
         const SizedBox(height: 22),
-        Text('En attente du paiement', textAlign: TextAlign.center, style: Kv.g(20, FontWeight.w800)),
+        Text(_late ? 'Confirmation en attente' : 'En attente du paiement', textAlign: TextAlign.center, style: Kv.g(20, FontWeight.w800)),
+        if (_late) ...[
+          const SizedBox(height: 10),
+          Text(
+            'Si vous avez déjà payé, ne repayez pas : vos Go arriveront automatiquement '
+            'dès que nous recevrons la confirmation d\'Orange, même plus tard. '
+            'Vous pouvez fermer cet écran et revenir dans « Acheter un forfait ».',
+            textAlign: TextAlign.center,
+            style: Kv.t(13, color: Kv.goldText),
+          ),
+        ],
         const SizedBox(height: 10),
         Text(
           'Tapez votre code secret ${o.operator == 'om' ? 'Orange Money' : 'MoMo'} pour payer '
@@ -525,16 +597,52 @@ class _ShopScreenState extends State<ShopScreen> {
               const SizedBox(height: 4),
               SelectableText(o.ussd, textAlign: TextAlign.center, style: Kv.g(17, FontWeight.w700, color: Kv.goldLight)),
               const SizedBox(height: 6),
-              Text('Commande ${o.ref} · reste $mm:$ss', style: Kv.t(11.5, color: Kv.muted)),
+              Text(_late ? 'Commande ${o.ref}' : 'Commande ${o.ref} · reste $mm:$ss', style: Kv.t(11.5, color: Kv.muted)),
             ],
           ),
         ),
+        if (_restarting) ...[
+          const SizedBox(height: 14),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Kv.green)),
+              const SizedBox(width: 10),
+              Text('Reconnexion du VPN…', style: Kv.t(13, color: Kv.green)),
+            ],
+          ),
+        ],
         const SizedBox(height: 18),
-        GradientButton(label: 'Relancer le paiement', icon: Icons.dialpad_rounded, onPressed: _dial),
-        const SizedBox(height: 10),
+        if (_claimed) ...[
+          GlassCard(
+            padding: const EdgeInsets.all(14),
+            child: Row(
+              children: [
+                const Icon(Icons.notifications_active_rounded, color: Kv.green),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'Le vendeur a été prévenu et va confirmer votre paiement. '
+                    'Vos Go arriveront automatiquement, restez sur cet écran ou revenez plus tard.',
+                    style: Kv.t(13, color: Kv.soft),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+        ] else ...[
+          GradientButton(
+            label: _claiming ? 'Vérification du paiement…' : 'J\'ai payé',
+            icon: Icons.check_circle_rounded,
+            isLoading: _claiming,
+            onPressed: _claiming ? null : _iPaid,
+          ),
+          const SizedBox(height: 10),
+        ],
         TextButton(
-          onPressed: _check,
-          child: Text('J\'ai payé : vérifier maintenant', style: Kv.t(14, color: Kv.goldText, w: FontWeight.w600)),
+          onPressed: _dial,
+          child: Text('Relancer le code de paiement', style: Kv.t(14, color: Kv.goldText, w: FontWeight.w600)),
         ),
         TextButton(
           onPressed: _cancelWaiting,
