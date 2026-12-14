@@ -326,7 +326,10 @@ jobs:
             separes)
               cp "build/app/outputs/flutter-apk/app-arm64-v8a-$MODE.apk" "out/$N-64bits.apk"
               cp "build/app/outputs/flutter-apk/app-armeabi-v7a-$MODE.apk" "out/$N-32bits.apk" ;;
-            *) cp "build/app/outputs/flutter-apk/app-$MODE.apk" "out/$N.apk" ;;
+            *) cp "build/app/outputs/flutter-apk/app-$MODE.apk" "out/$N.apk"
+               # Meme fichier avec un nom FIXE : le lien « .../releases/latest/download/KAMER-VPN.apk »
+               # telecharge toujours la derniere version.
+               mkdir -p rel && cp "out/$N.apk" rel/KAMER-VPN.apk ;;
           esac
           ls -lh out/
           echo "Contenu natif de l'APK :"; unzip -l out/*.apk | grep '\.so$' || true
@@ -343,5 +346,7 @@ jobs:
           tag_name: v${{ github.run_number }}
           name: KAMER VPN v${{ github.run_number }}
           body: APK signe, ${{ inputs.apk || 'universel' }}.
-          files: out/*.apk
+          files: |
+            out/*.apk
+            rel/*.apk
           make_latest: true
