@@ -1072,8 +1072,9 @@ class PayOrder {
         'created_at_ms': createdAtMs,
       };
 
+  /// Gardée 24 h : si le téléphone marchand était hors ligne, la confirmation peut arriver tard.
   bool get isExpiredLocally =>
-      DateTime.now().millisecondsSinceEpoch - createdAtMs > (minutes + 5) * 60 * 1000;
+      DateTime.now().millisecondsSinceEpoch - createdAtMs > 24 * 60 * 60 * 1000;
 }
 
 class PayStatus {
