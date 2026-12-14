@@ -260,6 +260,13 @@ class SupabaseService {
       );
     }
     if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      // Message écrit dans le script SQL (« raise exception '...' ») : affiché tel quel.
+      String? sqlMessage;
+      try {
+        final j = jsonDecode(resp.body);
+        if (j is Map && j['code'] == 'P0001' && j['message'] is String) sqlMessage = j['message'] as String;
+      } catch (_) {}
+      if (sqlMessage != null && sqlMessage.trim().isNotEmpty) throw SupabaseException(sqlMessage);
       throw SupabaseException(
         'Erreur Supabase (${resp.statusCode}). ${_shortBody(resp.body)}',
       );
@@ -267,6 +274,121 @@ class SupabaseService {
 
     if (resp.body.trim().isEmpty) return null;
     return jsonDecode(resp.body);
+  }
+
+  // ---------------------------------------------------------------------
+  // Paiement dans l'appli (Orange Money / MTN MoMo par code USSD)
+  // ---------------------------------------------------------------------
+
+  static const String _prefPayPhone = 'kamer_pay_phone';
+  static const String _prefPayPending = 'kamer_pay_pending';
+
+  /// Forfaits à vendre + modes de paiement disponibles.
+  Future<PayCatalog> payPlans() async {
+    final m = await _rpc('app_pay_plans', const {});
+    return PayCatalog.fromJson(m);
+  }
+
+  /// Crée la commande ; renvoie la référence et le code USSD à composer.
+  Future<PayOrder> payCreate({
+    required int planId,
+    required String phone,
+    required String operator,
+    String? codeId,
+    String? seller,
+    String planName = '',
+  }) async {
+    final deviceId = await getOrCreateDeviceId();
+    final m = await _rpc('app_pay_create', {
+      'p_device_id': deviceId,
+      'p_plan_id': planId,
+      'p_phone': phone,
+      'p_operator': operator,
+      'p_code_id': codeId,
+      'p_seller': (seller == null || seller.trim().isEmpty) ? null : seller.trim(),
+    });
+    final order = PayOrder.fromJson(m).withPlanName(planName);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_prefPayPhone, phone);
+    await prefs.setString(_prefPayPending, jsonEncode(order.toJson()));
+    return order;
+  }
+
+  /// État d'une commande : pending, paid, expired, cancelled, unknown.
+  Future<PayStatus> payStatus(String ref) async {
+    final deviceId = await getOrCreateDeviceId();
+    final m = await _rpc('app_pay_status', {'p_ref': ref, 'p_device_id': deviceId});
+    return PayStatus.fromJson(m);
+  }
+
+  Future<String?> lastPayPhone() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(_prefPayPhone);
+  }
+
+  /// Commande en cours gardée sur le téléphone (appli fermée pendant le paiement).
+  Future<PayOrder?> pendingPayOrder() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_prefPayPending);
+      if (raw == null) return null;
+      return PayOrder.fromJson(Map<String, dynamic>.from(jsonDecode(raw) as Map));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> clearPendingPayOrder() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_prefPayPending);
+  }
+
+  static const String _prefRefCode = 'kamer_ref_code';
+
+  /// Code revendeur de ce téléphone : reçu par le lien du revendeur (kamervpn://achat?r=CODE),
+  /// ou copié par la page du lien avant l'installation (« KAMERVPN-REF:CODE »).
+  Future<String?> referralCode({bool readClipboard = false}) async {
+    final fromLink = await referralFromLink();
+    if (fromLink != null) return fromLink;
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getString(_prefRefCode);
+    if (saved != null && saved.isNotEmpty) return saved;
+    if (readClipboard) {
+      try {
+        final clip = await Clipboard.getData('text/plain');
+        final m = RegExp(r'KAMERVPN-REF:([A-Za-z0-9_-]{3,20})').firstMatch(clip?.text ?? '');
+        if (m != null) {
+          final code = m.group(1)!.toUpperCase();
+          await prefs.setString(_prefRefCode, code);
+          return code;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  /// Code reçu à l'instant par un lien revendeur (null s'il n'y en a pas).
+  Future<String?> referralFromLink() async {
+    try {
+      final fromLink = await _native.invokeMethod<String>('takeReferral');
+      if (fromLink != null && fromLink.isNotEmpty) {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(_prefRefCode, fromLink);
+        return fromLink;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Le code revendeur existe-t-il, et ce téléphone a-t-il déjà un revendeur (à vie) ?
+  Future<Map<String, dynamic>> checkSeller(String code) async {
+    final deviceId = await getOrCreateDeviceId();
+    return _rpc('app_pay_seller', {'p_code': code, 'p_device_id': deviceId});
+  }
+
+  /// Lance le code USSD (#150*46*...#) : le client n'a plus qu'à taper son code secret.
+  Future<void> dialUssd(String code) async {
+    await _native.invokeMethod<String>('dialUssd', {'code': code});
   }
 
   // ---------------------------------------------------------------------
