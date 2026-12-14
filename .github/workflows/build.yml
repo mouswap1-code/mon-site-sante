@@ -8,10 +8,17 @@ on:
         default: release
         options: [release, debug]
       sign:
-        description: Signer avec la signature de lutilisateur
+        description: Signer avec ta cle (toujours true pour partager)
         type: choice
-        default: 'false'
-        options: ['false', 'true']
+        default: 'true'
+        options: ['true', 'false']
+      apk:
+        description: Type d'APK
+        type: choice
+        default: universel
+        options: [universel, leger, separes]
+permissions:
+  contents: write
 env:
   SINGBOX_VERSION: '1.14.4'
 jobs:
@@ -44,24 +51,8 @@ jobs:
             case "$NAME" in [0-9]*|"") NAME="app_$NAME";; esac
             flutter create --platforms=android --project-name "$NAME" .
           fi
-      - name: Construire le moteur Xray/V2Ray (libv2ray.aar)
-        run: |
-          mkdir -p android/app/libs
-          # Si la construction echoue, on continue : l'APK marchera sans V2Ray (XrayRunner est charge par reflexion).
-          (
-            set -e
-            W="$RUNNER_TEMP/xraylib"
-            rm -rf "$W"
-            git clone --depth 1 https://github.com/2dust/AndroidLibXrayLite "$W"
-            cd "$W"
-            go install golang.org/x/mobile/cmd/gomobile@latest
-            export PATH="$PATH:$(go env GOPATH)/bin"
-            gomobile init
-            go get golang.org/x/mobile/bind golang.org/x/mobile/cmd/gomobile || true
-            go mod tidy -v
-            gomobile bind -v -target=android/arm,android/arm64 -androidapi 24 -trimpath -ldflags='-s -w -buildid= -checklinkname=0' -o "$GITHUB_WORKSPACE/android/app/libs/libv2ray.aar" ./
-          ) || { echo "::warning::libv2ray.aar non construite : le protocole V2Ray sera absent de cet APK"; rm -f android/app/libs/libv2ray.aar; }
-          ls -lh android/app/libs/ || true
+      # Moteur Xray retire : sing-box gere V2Ray (VLESS, VMess, Trojan, SS...), Hysteria et TUIC.
+      # APK beaucoup plus leger.
       - name: Integrer le moteur VPN natif (sources Kotlin, manifest, gradle)
         run: |
           set -e
@@ -74,9 +65,7 @@ jobs:
           sed "s/__PKG__/$PKG/" native/MainActivity.kt.tpl > "$DEST/MainActivity.kt"
           find native -name '*.kt' -exec cp {} android/app/src/main/kotlin/com/tchiroma/vpn/ \;
           mkdir -p android/app/libs
-          # Moteur Xray/V2Ray : libv2ray.aar est construite par l'etape precedente
-          # (android/app/libs/libv2ray.aar). Si elle manque, l'APK reste valide (SSH...) sans V2Ray.
-          python3 - <<'PY2'
+                    python3 - <<'PY2'
           import re, os
           m = "android/app/src/main/AndroidManifest.xml"
           s = open(m).read()
@@ -166,7 +155,6 @@ jobs:
       # Version figee : le format de config change entre versions majeures.
       - name: Telecharger les sources sing-box
         id: sbsrc
-        continue-on-error: true
         run: |
           rm -rf "$RUNNER_TEMP/sing-box"
           git clone --depth 1 --branch "v${{ env.SINGBOX_VERSION }}" https://github.com/SagerNet/sing-box "$RUNNER_TEMP/sing-box"
@@ -178,8 +166,8 @@ jobs:
       - name: Construire sing-box (libsingbox.so, arm64 + arm32)
         if: steps.sbsrc.outcome == 'success'
         run: |
-          # Si la construction echoue, l'APK reste valide : V2Ray repasse par Xray,
-          # et seuls Hysteria / UDP / sing-box affichent « moteur absent ».
+          # sing-box est maintenant le SEUL moteur V2Ray : s'il ne se construit pas, le build s'arrete
+          # (mieux qu'un APK qui ne se connecte pas).
           OUT="$GITHUB_WORKSPACE/android/app/src/main/jniLibs"
           (
             set -e
@@ -192,7 +180,7 @@ jobs:
               go build -v -trimpath -tags "$TAGS" -ldflags "$LD" -o "$OUT/arm64-v8a/libsingbox.so" ./cmd/sing-box
             CGO_ENABLED=1 GOOS=android GOARCH=arm GOARM=7 CC="$TC/armv7a-linux-androideabi24-clang" \
               go build -v -trimpath -tags "$TAGS" -ldflags "$LD" -o "$OUT/armeabi-v7a/libsingbox.so" ./cmd/sing-box
-          ) || { echo "::warning::sing-box non construit : Hysteria/UDP/sing-box seront absents de cet APK"; rm -f "$OUT"/*/libsingbox.so; }
+          ) || { echo "::error::sing-box non construit : relance le build"; exit 1; }
           ls -lh "$OUT"/*/ || true
       - name: Appliquer l'icone FlutterForge
         run: |
@@ -249,7 +237,7 @@ jobs:
           PY3
       - run: flutter pub get
       - name: Preparer la signature
-        if: inputs.build_mode == 'release' && inputs.sign == 'true'
+        if: (inputs.build_mode || 'release') == 'release' && (inputs.sign || 'true') == 'true'
         env:
           KS_KIND: ${{ secrets.ANDROID_SIGN_KIND }}
           KEY_PEM: ${{ secrets.ANDROID_KEY_PEM }}
@@ -259,6 +247,10 @@ jobs:
           KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KS_KEYPASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          if [ -z "$KS_ALIAS" ] || { [ -z "$KS_B64" ] && [ -z "$KEY_PEM" ]; }; then
+            echo "::error::Cle de signature absente : ajoute les secrets ANDROID_... (voir SIGNATURE.md) ou lance avec sign=false"
+            exit 1
+          fi
           if [ "$KS_KIND" = "pem" ]; then
             printf '%s' "$KEY_PEM" > "$RUNNER_TEMP/key.pem"
             printf '%s' "$CERT_PEM" > "$RUNNER_TEMP/cert.pem"
@@ -293,25 +285,63 @@ jobs:
               tail = re.sub(r"(release\s*\{)", lambda m: m.group(1) + "\n            " + ref, tail, count=1)
           open(g, "w").write(head + blk + tail)
           PY
-      - name: Build APK (un APK par type de processeur, plus leger)
+      - name: Garder seulement les processeurs choisis
+        run: |
+          python3 - <<'PY4'
+          import os
+          kind = os.environ.get("APK", "universel")
+          g = next(p for p in ("android/app/build.gradle.kts", "android/app/build.gradle") if os.path.exists(p))
+          t = open(g).read()
+          # x86 = emulateurs seulement ; « leger » = un seul APK 32 bits (marche sur presque tous les telephones)
+          ex = ["lib/x86/**", "lib/x86_64/**"] + (["lib/arm64-v8a/**"] if kind == "leger" else [])
+          if g.endswith(".kts"):
+              t += "\nandroid { packaging { jniLibs { excludes += setOf(" + ", ".join('"%s"' % e for e in ex) + ") } } }\n"
+          else:
+              t += "\nandroid { packagingOptions { jniLibs { excludes += [" + ", ".join("'%s'" % e for e in ex) + "] } } }\n"
+          open(g, "w").write(t)
+          PY4
+        env:
+          APK: ${{ inputs.apk || 'universel' }}
+      - name: Build APK
+        env:
+          APK: ${{ inputs.apk || 'universel' }}
+          MODE: ${{ inputs.build_mode || 'release' }}
         run: |
           # Numero de version = numero du build GitHub (#57...) : sert a la mise a jour obligatoire
-          echo "Numero de version de cet APK : ${{ github.run_number }}"
+          echo "Numero de version de cet APK : ${{ github.run_number }} ($APK)"
+          case "$APK" in
+            leger)     OPTS="--target-platform android-arm" ;;
+            universel) OPTS="--target-platform android-arm,android-arm64" ;;
+            *)         OPTS="--split-per-abi --target-platform android-arm,android-arm64" ;;
+          esac
           # Si Maven/Gradle refuse temporairement (erreur 429), on attend et on reessaie (3 essais)
           for i in 1 2 3; do
-            if flutter build apk --${{ inputs.build_mode || 'release' }} --obfuscate --split-debug-info=build/symbols --split-per-abi --target-platform android-arm,android-arm64 --build-number=${{ github.run_number }}; then break; fi
+            if flutter build apk --$MODE --obfuscate --split-debug-info=build/symbols $OPTS --build-number=${{ github.run_number }}; then break; fi
             if [ "$i" = 3 ]; then exit 1; fi
             echo "Echec du build (essai $i) : nouvel essai dans $((i*90)) s"; sleep $((i*90))
           done
-          ls -lh build/app/outputs/flutter-apk/
-      - name: Envoyer l'APK 64 bits (la plupart des telephones)
+          mkdir -p out
+          N="KAMER-VPN-v${{ github.run_number }}"
+          case "$APK" in
+            separes)
+              cp "build/app/outputs/flutter-apk/app-arm64-v8a-$MODE.apk" "out/$N-64bits.apk"
+              cp "build/app/outputs/flutter-apk/app-armeabi-v7a-$MODE.apk" "out/$N-32bits.apk" ;;
+            *) cp "build/app/outputs/flutter-apk/app-$MODE.apk" "out/$N.apk" ;;
+          esac
+          ls -lh out/
+          echo "Contenu natif de l'APK :"; unzip -l out/*.apk | grep '\.so$' || true
+      - name: Envoyer l'APK (Artifacts)
         uses: actions/upload-artifact@v4
         with:
-          name: KAMER-VPN-v${{ github.run_number }}-arm64-${{ inputs.build_mode || 'release' }}
-          path: build/app/outputs/flutter-apk/app-arm64-v8a-${{ inputs.build_mode || 'release' }}.apk
-      - name: Envoyer l'APK 32 bits (anciens telephones)
-        uses: actions/upload-artifact@v4
+          name: KAMER-VPN-v${{ github.run_number }}-${{ inputs.apk || 'universel' }}-${{ inputs.build_mode || 'release' }}
+          path: out/*.apk
+      # APK signe : publie aussi dans « Releases » = lien direct a partager, sans zip
+      - name: Publier dans Releases (lien de telechargement direct)
+        if: (inputs.build_mode || 'release') == 'release' && (inputs.sign || 'true') == 'true'
+        uses: softprops/action-gh-release@v2
         with:
-          name: KAMER-VPN-v${{ github.run_number }}-arm32-${{ inputs.build_mode || 'release' }}
-          path: build/app/outputs/flutter-apk/app-armeabi-v7a-${{ inputs.build_mode || 'release' }}.apk
-          
+          tag_name: v${{ github.run_number }}
+          name: KAMER VPN v${{ github.run_number }}
+          body: APK signe, ${{ inputs.apk || 'universel' }}.
+          files: out/*.apk
+          make_latest: true
