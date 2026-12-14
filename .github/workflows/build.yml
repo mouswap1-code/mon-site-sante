@@ -81,7 +81,7 @@ jobs:
           m = "android/app/src/main/AndroidManifest.xml"
           s = open(m).read()
           perms = '<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\n    '
-          for perm in ("FOREGROUND_SERVICE", "FOREGROUND_SERVICE_SYSTEM_EXEMPTED", "FOREGROUND_SERVICE_SPECIAL_USE", "POST_NOTIFICATIONS", "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", "QUERY_ALL_PACKAGES"):
+          for perm in ("FOREGROUND_SERVICE", "FOREGROUND_SERVICE_SYSTEM_EXEMPTED", "FOREGROUND_SERVICE_SPECIAL_USE", "POST_NOTIFICATIONS", "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", "QUERY_ALL_PACKAGES", "CALL_PHONE"):
               if "android.permission." + perm + '"' not in s:
                   s = s.replace("<application", '<uses-permission android:name="android.permission.' + perm + '"/>\n    <application', 1)
           if "android.permission.INTERNET" not in s:
@@ -101,6 +101,17 @@ jobs:
           svc = '<service android:name="com.tchiroma.vpn.TchiromaVpnService" android:permission="android.permission.BIND_VPN_SERVICE" android:process=":vpn" android:stopWithTask="false" android:foregroundServiceType="systemExempted|specialUse" android:exported="false">\n            <intent-filter><action android:name="android.net.VpnService"/></intent-filter>\n            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="vpn"/>\n        </service>\n        '
           if "TchiromaVpnService" not in s:
               s = s.replace("</application>", svc + "</application>", 1)
+          # Lien revendeur : kamervpn://achat?r=CODE ouvre l'appli (Flutter ne doit pas le traiter comme une page)
+          if 'android:scheme="kamervpn"' not in s:
+              flt = ('<intent-filter>\n'
+                     '                <action android:name="android.intent.action.VIEW"/>\n'
+                     '                <category android:name="android.intent.category.DEFAULT"/>\n'
+                     '                <category android:name="android.intent.category.BROWSABLE"/>\n'
+                     '                <data android:scheme="kamervpn"/>\n'
+                     '            </intent-filter>\n'
+                     '            <meta-data android:name="flutter_deeplinking_enabled" android:value="false"/>\n        ')
+              i = s.index("</activity>")
+              s = s[:i] + flt + s[i:]
           open(m, "w").write(s)
           g = next(p for p in ("android/app/build.gradle.kts", "android/app/build.gradle") if os.path.exists(p))
           t = open(g).read()
