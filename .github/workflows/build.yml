@@ -51,8 +51,23 @@ jobs:
             case "$NAME" in [0-9]*|"") NAME="app_$NAME";; esac
             flutter create --platforms=android --project-name "$NAME" .
           fi
-      # Moteur Xray retire : sing-box gere V2Ray (VLESS, VMess, Trojan, SS...), Hysteria et TUIC.
-      # APK beaucoup plus leger.
+      # Moteur Xray (V2Ray) : moteur principal pour les configs V2Ray, comme dans le projet TCHIROMA.
+      # sing-box reste en secours et gere Hysteria / TUIC.
+      - name: Construire le moteur Xray/V2Ray (libv2ray.aar)
+        run: |
+          mkdir -p android/app/libs
+          W="$RUNNER_TEMP/xraylib"
+          rm -rf "$W"
+          git clone --depth 1 https://github.com/2dust/AndroidLibXrayLite "$W"
+          cd "$W"
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          gomobile init
+          go get golang.org/x/mobile/bind golang.org/x/mobile/cmd/gomobile || true
+          go mod tidy -v
+          gomobile bind -v -target=android/arm,android/arm64 -androidapi 24 -trimpath -ldflags='-s -w -buildid= -checklinkname=0' -o "$GITHUB_WORKSPACE/android/app/libs/libv2ray.aar" ./ \
+            || { echo "::error::Moteur Xray non construit : relance le build"; exit 1; }
+          ls -lh "$GITHUB_WORKSPACE/android/app/libs/"
       - name: Integrer le moteur VPN natif (sources Kotlin, manifest, gradle)
         run: |
           set -e
