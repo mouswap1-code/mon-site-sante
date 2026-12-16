@@ -145,7 +145,12 @@ class XrayRunner(private val ctx: Context) {
         val config = prepare(rawJson, socksPort)
         try {
             val lib = Class.forName("libv2ray.Libv2ray")
-            val handlerCls = Class.forName("libv2ray.CoreCallbackHandler")
+            // Ancienne version de la librairie (V2RayPoint), comme dans le projet TCHIROMA
+            val handlerCls = try { Class.forName("libv2ray.CoreCallbackHandler") } catch (_: Throwable) {
+                startLegacy(lib, config)
+                waitSocks(socksPort)
+                return
+            }
 
             lib.getMethod("initCoreEnv", String::class.java, String::class.java)
                 .invoke(null, ctx.filesDir.absolutePath, "")
@@ -172,6 +177,44 @@ class XrayRunner(private val ctx: Context) {
             throw IllegalStateException("Xray : ${e.targetException?.message ?: e.message}")
         }
 
+        waitSocks(socksPort)
+    }
+
+    /** API « V2RayPoint » : initV2Env + newV2RayPoint + runLoop. */
+    private fun startLegacy(lib: Class<*>, config: String) {
+        try {
+            lib.getMethod("initV2Env", String::class.java, String::class.java)
+                .invoke(null, ctx.filesDir.absolutePath, "")
+        } catch (_: NoSuchMethodException) {
+            lib.getMethod("initV2Env", String::class.java).invoke(null, ctx.filesDir.absolutePath)
+        }
+        val supCls = Class.forName("libv2ray.V2RayVPNServiceSupportsSet")
+        val sup = Proxy.newProxyInstance(supCls.classLoader, arrayOf(supCls)) { proxy, m, args ->
+            when (m.name) {
+                "protect" -> true // l'appli est exclue du tunnel : rien à protéger
+                "onEmitStatus" -> { lastStatus = args?.getOrNull(1)?.toString() ?: ""; 0L }
+                "setup", "prepare", "shutdown" -> 0L
+                "toString" -> "KamerXraySupport"
+                "hashCode" -> System.identityHashCode(proxy)
+                "equals" -> proxy === args?.getOrNull(0)
+                else -> null
+            }
+        }
+        val point = lib.getMethod("newV2RayPoint", supCls, Boolean::class.javaPrimitiveType).invoke(null, sup, true)
+            ?: throw IllegalStateException("Xray : moteur introuvable.")
+        controller = point
+        point.javaClass.getMethod("setConfigureFileContent", String::class.java).invoke(point, config)
+        try {
+            val o = JSONObject(config).optJSONArray("outbounds")?.optJSONObject(0)?.optJSONObject("settings")
+            val srv = o?.optJSONArray("vnext")?.optJSONObject(0) ?: o?.optJSONArray("servers")?.optJSONObject(0)
+            if (srv != null) point.javaClass.getMethod("setDomainName", String::class.java)
+                .invoke(point, srv.optString("address") + ":" + srv.optString("port"))
+        } catch (_: Throwable) {}
+        point.javaClass.getMethod("runLoop", Boolean::class.javaPrimitiveType).invoke(point, false)
+        started = true
+    }
+
+    private fun waitSocks(socksPort: Int) {
         // Attendre que le proxy SOCKS écoute vraiment (3 s max)
         val deadline = System.currentTimeMillis() + 3000
         while (System.currentTimeMillis() < deadline) {

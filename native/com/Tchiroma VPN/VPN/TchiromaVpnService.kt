@@ -125,7 +125,27 @@ class TchiromaVpnService : VpnService() {
                     socks = s
                     s.start()
                 }
-                "xray" -> startXray(j)
+                "xray" -> {
+                    // V2Ray : Xray d'abord (comme dans le projet TCHIROMA), sing-box en secours
+                    val sbCfg = j.optString("singbox")
+                    if (XrayRunner.available()) {
+                        try {
+                            startXray(j)
+                        } catch (e: Throwable) {
+                            xray?.stop(); xray = null
+                            if (sbCfg.isNotEmpty() && SingBoxRunner.available(this) && alive(my)) {
+                                CrashReporter.step("Xray en échec, essai avec sing-box")
+                                val sb = SingBoxRunner(applicationContext)
+                                singbox = sb
+                                sb.start(sbCfg, SOCKS_PORT)
+                            } else throw e
+                        }
+                    } else if (sbCfg.isNotEmpty() && SingBoxRunner.available(this)) {
+                        val sb = SingBoxRunner(applicationContext)
+                        singbox = sb
+                        sb.start(sbCfg, SOCKS_PORT)
+                    } else startXray(j)
+                }
                 "singbox" -> {
                     val fallback = j.optString("xray")
                     if (!SingBoxRunner.available(this) && fallback.isNotEmpty() && XrayRunner.available()) {
