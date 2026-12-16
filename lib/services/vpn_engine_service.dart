@@ -740,7 +740,7 @@ class VpnEngineService extends ChangeNotifier {
     } else {
       final usage = Map<String, double>.from(s.device.serverUsage);
       for (final x in s.servers) {
-        if (x.isFreeServer) {
+        if (s.isFreeExtra(x.id)) {
           usage.remove(x.id);
           _pendingGb.remove(x.id);
         }
@@ -1118,9 +1118,22 @@ class VpnEngineService extends ChangeNotifier {
     // ---- Moteur sing-box : V2Ray (VLESS/VMess/Trojan/SS), Hysteria, UDP, sing-box ----
     if (p == 'v2ray' || p == 'hysteria' || p == 'udp' || p == 'singbox') {
       final xray = p == 'v2ray' ? _v2rayConfig(s) : '';
+      // V2Ray : Xray en premier (il lit toutes les configs : TCP + en-tête HTTP,
+      // chaînage dialerProxy, XHTTP, mKCP...). sing-box ne sert que de secours.
+      // (un lien vless:// / vmess:// collé tel quel est lu par sing-box)
+      final raw = s.v2rayJson.trim();
+      final isXrayJson = raw.isEmpty || raw.startsWith('{');
+      if (p == 'v2ray' && xray.isNotEmpty && isXrayJson) {
+        String? sb;
+        try {
+          sb = jsonEncode(SingBoxConfig.outboundFor(s, xrayFallbackJson: xray));
+        } catch (_) {
+          sb = null; // option que sing-box ne connaît pas : Xray seul
+        }
+        return {'engine': 'xray', 'xray': xray, if (sb != null) 'singbox': sb};
+      }
       try {
         final ob = SingBoxConfig.outboundFor(s, xrayFallbackJson: xray);
-        // Un seul moteur dans l'appli : sing-box (Xray retiré pour alléger l'APK).
         return {'engine': 'singbox', 'singbox': jsonEncode(ob)};
       } catch (e) {
         final m = e is SingBoxConfigError ? e.message : e.toString();
