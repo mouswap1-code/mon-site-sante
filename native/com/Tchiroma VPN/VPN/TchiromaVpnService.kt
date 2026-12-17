@@ -40,8 +40,7 @@ class TchiromaVpnService : VpnService() {
     private var tun: ParcelFileDescriptor? = null
     private var ssh: SshTunnel? = null
     private var socks: Socks5Server? = null
-    private var xray: XrayRunner? = null
-    private var singbox: SingBoxRunner? = null
+    private var v2: V2RayEngine? = null
     private var hevStarted = false
 
     // Numéro de la tentative en cours : une ancienne tentative s'arrête d'elle-même.
@@ -125,51 +124,17 @@ class TchiromaVpnService : VpnService() {
                     socks = s
                     s.start()
                 }
-                "xray" -> {
-                    // V2Ray : Xray d'abord (comme dans le projet TCHIROMA), sing-box en secours
-                    val sbCfg = j.optString("singbox")
-                    if (XrayRunner.available()) {
-                        try {
-                            startXray(j)
-                        } catch (e: Throwable) {
-                            xray?.stop(); xray = null
-                            if (sbCfg.isNotEmpty() && SingBoxRunner.available(this) && alive(my)) {
-                                CrashReporter.step("Xray en échec, essai avec sing-box")
-                                val sb = SingBoxRunner(applicationContext)
-                                singbox = sb
-                                sb.start(sbCfg, SOCKS_PORT)
-                            } else throw e
-                        }
-                    } else if (sbCfg.isNotEmpty() && SingBoxRunner.available(this)) {
-                        val sb = SingBoxRunner(applicationContext)
-                        singbox = sb
-                        sb.start(sbCfg, SOCKS_PORT)
-                    } else startXray(j)
-                }
-                "singbox" -> {
-                    val fallback = j.optString("xray")
-                    if (!SingBoxRunner.available(this) && fallback.isNotEmpty() && XrayRunner.available()) {
-                        // APK sans sing-box : V2Ray continue de marcher avec Xray.
-                        startXray(j)
-                    } else {
-                        val sb = SingBoxRunner(applicationContext)
-                        singbox = sb
-                        try {
-                            sb.start(j.getString("singbox"), SOCKS_PORT)
-                        } catch (e: Throwable) {
-                            singbox = null
-                            // Config V2Ray refusée par sing-box : dernier essai avec Xray.
-                            if (fallback.isNotEmpty() && XrayRunner.available() && alive(my)) {
-                                CrashReporter.step("sing-box en échec, essai avec Xray")
-                                startXray(j)
-                            } else throw e
-                        }
-                    }
+                "v2ray" -> {
+                    // Moteur V2Ray de TCHIROMA (libv2ray + tun2socks)
+                    val v = V2RayEngine(this)
+                    v2 = v
+                    v.start(j.opt("v2ray")?.toString() ?: "")
                 }
                 else -> throw IllegalStateException("Protocole non pris en charge.")
             }
             if (!alive(my)) return
-            establishTun()
+            val eng = v2
+            if (eng != null) establishV2Tun(eng) else establishTun()
             if (!alive(my)) return
             VpnState.startedAt = System.currentTimeMillis()
             VpnState.phase = "running"
@@ -181,13 +146,22 @@ class TchiromaVpnService : VpnService() {
         }
     }
 
-    private fun startXray(j: JSONObject) {
-        CrashReporter.step("démarrage du moteur V2Ray (Xray)")
-        val x = XrayRunner(applicationContext)
-        xray = x
-        // Le panel envoie la config soit en texte JSON, soit en objet JSON
-        val raw = j.opt("xray")?.toString() ?: ""
-        x.start(raw, SOCKS_PORT)
+    /** Interface VPN identique à TCHIROMA (V2Service.setup). */
+    private fun establishV2Tun(eng: V2RayEngine) {
+        CrashReporter.step("création de l'interface VPN (V2Ray)")
+        val b = Builder()
+            .setSession("KAMER VPN")
+            .setMtu(1500)
+            .addAddress("26.26.26.1", 30)
+            .addRoute("0.0.0.0", 0)
+            .addDnsServer("1.1.1.1")
+            .addDnsServer("8.8.4.4")
+        // Le moteur lui-même ne passe pas dans le tunnel
+        b.addDisallowedApplication(packageName)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) b.setMetered(false)
+        val pfd = b.establish() ?: throw IllegalStateException("Android a refusé le VPN : un autre VPN est actif (NPV, etc.). Déconnectez-le, désactivez son « VPN permanent », puis réessayez.")
+        tun = pfd
+        eng.startTun2socks(pfd)
     }
 
     private fun describe(e: Throwable): String {
@@ -216,7 +190,7 @@ class TchiromaVpnService : VpnService() {
             .addRoute("0.0.0.0", 0)
             .addDnsServer("8.8.8.8")
             .addDnsServer("1.1.1.1")
-        // Les connexions de l'appli elle-même (SSH / Xray) ne passent pas dans le tunnel.
+        // Les connexions de l'appli elle-même (SSH) ne passent pas dans le tunnel.
         b.addDisallowedApplication(packageName)
         val pfd = b.establish() ?: throw IllegalStateException("Android a refusé le VPN : un autre VPN est actif (NPV, etc.). Déconnectez-le, désactivez son « VPN permanent », puis réessayez.")
         tun = pfd
@@ -289,14 +263,9 @@ class TchiromaVpnService : VpnService() {
                 fail("L'accès à ce serveur a expiré. Tunnel fermé.", my)
                 return
             }
-            val x = xray
-            if (x != null && !x.isAlive) {
+            val v = v2
+            if (v != null && !v.isAlive) {
                 fail("Le moteur V2Ray s'est arrêté. Vérifiez la configuration du serveur.", my)
-                return
-            }
-            val sb = singbox
-            if (sb != null && !sb.isAlive) {
-                fail("Le moteur sing-box s'est arrêté. Vérifiez la configuration du serveur.", my)
                 return
             }
             val t = ssh
@@ -451,10 +420,8 @@ class TchiromaVpnService : VpnService() {
         socks = null
         try { ssh?.close() } catch (_: Throwable) {}
         ssh = null
-        try { xray?.stop() } catch (_: Throwable) {}
-        xray = null
-        try { singbox?.stop() } catch (_: Throwable) {}
-        singbox = null
+        try { v2?.stop() } catch (_: Throwable) {}
+        v2 = null
     }
 
     override fun onRevoke() {
