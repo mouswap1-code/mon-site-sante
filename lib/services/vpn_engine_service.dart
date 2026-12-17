@@ -7,7 +7,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/vpn_models.dart';
 import 'security_service.dart';
-import 'singbox_config.dart';
 import 'supabase_service.dart';
 import 'trusted_clock.dart';
 
@@ -379,11 +378,7 @@ class VpnEngineService extends ChangeNotifier {
       case 'udp':
         return _udpConfig(server);
       case 'singbox':
-        try {
-          return const JsonEncoder.withIndent('  ').convert(SingBoxConfig.outboundFor(server));
-        } catch (e) {
-          return '# sing-box : $e';
-        }
+        return server.singboxConfig;
     }
     return _sshProfile(server);
   }
@@ -1115,30 +1110,17 @@ class VpnEngineService extends ChangeNotifier {
   Map<String, dynamic>? _nativeConfig(VpnServer s) {
     final p = s.protocol;
 
-    // ---- Moteur sing-box : V2Ray (VLESS/VMess/Trojan/SS), Hysteria, UDP, sing-box ----
-    if (p == 'v2ray' || p == 'hysteria' || p == 'udp' || p == 'singbox') {
-      final xray = p == 'v2ray' ? _v2rayConfig(s) : '';
-      // V2Ray : Xray en premier (il lit toutes les configs : TCP + en-tête HTTP,
-      // chaînage dialerProxy, XHTTP, mKCP...). sing-box ne sert que de secours.
-      // (un lien vless:// / vmess:// collé tel quel est lu par sing-box)
-      final raw = s.v2rayJson.trim();
-      final isXrayJson = raw.isEmpty || raw.startsWith('{');
-      if (p == 'v2ray' && xray.isNotEmpty && isXrayJson) {
-        String? sb;
-        try {
-          sb = jsonEncode(SingBoxConfig.outboundFor(s, xrayFallbackJson: xray));
-        } catch (_) {
-          sb = null; // option que sing-box ne connaît pas : Xray seul
-        }
-        return {'engine': 'xray', 'xray': xray, if (sb != null) 'singbox': sb};
+    // ---- V2Ray (VLESS / VMess / Trojan / Shadowsocks) : moteur de TCHIROMA ----
+    // La config JSON complète est envoyée telle quelle (ou le lien vless://, converti par le moteur).
+    if (p == 'v2ray' || p == 'singbox') {
+      final cfg = p == 'v2ray' ? _v2rayConfig(s) : s.singboxConfig.trim();
+      if (cfg.isEmpty) {
+        throw PlatformException(code: 'CONFIG', message: 'Ce serveur n\'a pas de configuration V2Ray.');
       }
-      try {
-        final ob = SingBoxConfig.outboundFor(s, xrayFallbackJson: xray);
-        return {'engine': 'singbox', 'singbox': jsonEncode(ob)};
-      } catch (e) {
-        final m = e is SingBoxConfigError ? e.message : e.toString();
-        throw PlatformException(code: 'CONFIG', message: 'Config du serveur non prise en charge : $m');
-      }
+      return {'engine': 'v2ray', 'v2ray': cfg};
+    }
+    if (p == 'hysteria' || p == 'udp') {
+      throw PlatformException(code: 'CONFIG', message: 'Ce type de serveur (UDP / Hysteria) n\'est pas encore disponible dans cette version.');
     }
 
     String connectHost = s.serverIp;
