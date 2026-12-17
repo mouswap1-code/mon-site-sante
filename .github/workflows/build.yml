@@ -49,29 +49,19 @@ jobs:
             case "$NAME" in [0-9]*|"") NAME="app_$NAME";; esac
             flutter create --platforms=android --project-name "$NAME" .
           fi
-      # Moteur V2Ray de TCHIROMA : librairie libv2ray (Xray-core v25.10.15, API V2RayPoint).
-      # Telechargee telle quelle ; si le telechargement echoue, construite depuis la meme version.
+      # Moteur V2Ray de TCHIROMA : sa propre librairie libv2ray (Xray-core v25.10.15, API V2RayPoint),
+      # rangee dans le depot en native/libv2ray/libv2ray-tchiroma.aar.xz (arm64 + arm32).
       - name: Moteur V2Ray TCHIROMA (libv2ray.aar v25.10.15)
         run: |
           mkdir -p android/app/libs
+          SRC=native/libv2ray/libv2ray-tchiroma.aar.xz
           AAR="$GITHUB_WORKSPACE/android/app/libs/libv2ray.aar"
-          if curl -fL --retry 3 -o "$AAR" https://github.com/2dust/AndroidLibXrayLite/releases/download/v25.10.15/libv2ray.aar \
-             && unzip -l "$AAR" | grep -q "classes.jar"; then
-            echo "libv2ray.aar telechargee"
-          else
-            echo "Telechargement impossible : construction depuis les sources v25.10.15"
-            rm -f "$AAR"
-            W="$RUNNER_TEMP/xraylib"; rm -rf "$W"
-            git clone --depth 1 --branch v25.10.15 https://github.com/2dust/AndroidLibXrayLite "$W"
-            cd "$W"
-            go install golang.org/x/mobile/cmd/gomobile@latest
-            export PATH="$PATH:$(go env GOPATH)/bin"
-            gomobile init
-            go mod tidy -v
-            gomobile bind -v -target=android/arm,android/arm64 -androidapi 24 -trimpath -ldflags='-s -w -buildid= -checklinkname=0' -o "$AAR" ./ \
-              || { echo "::error::Moteur V2Ray non obtenu : relance le build"; exit 1; }
-          fi
-          unzip -l "$AAR" | grep -E "libgojni|geoip|geosite" || true
+          [ -f "$SRC" ] || { echo "::error::$SRC manquant : envoie ce fichier dans native/libv2ray/"; exit 1; }
+          xz -dc "$SRC" > "$AAR" || { echo "::error::$SRC abime : renvoie-le"; exit 1; }
+          unzip -l "$AAR" | grep -q "libv2ray/V2RayPoint.class" \
+            || { echo "::error::Ce libv2ray.aar n'est pas celui de TCHIROMA (V2RayPoint absent)"; exit 1; }
+          echo "Moteur V2Ray TCHIROMA pret"
+          unzip -l "$AAR" | grep -E "libgojni|geoip|geosite|V2RayPoint"
           ls -lh android/app/libs/
       - name: Integrer le moteur VPN natif (sources Kotlin, manifest, gradle)
         run: |
