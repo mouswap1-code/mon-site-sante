@@ -58,10 +58,13 @@ jobs:
           AAR="$GITHUB_WORKSPACE/android/app/libs/libv2ray.aar"
           [ -f "$SRC" ] || { echo "::error::$SRC manquant : envoie ce fichier dans native/libv2ray/"; exit 1; }
           xz -dc "$SRC" > "$AAR" || { echo "::error::$SRC abime : renvoie-le"; exit 1; }
-          unzip -l "$AAR" | grep -q "libv2ray/V2RayPoint.class" \
+          unzip -p "$AAR" classes.jar > "$RUNNER_TEMP/v2classes.jar"
+          unzip -l "$RUNNER_TEMP/v2classes.jar" > "$RUNNER_TEMP/v2list.txt"
+          grep -q "libv2ray/V2RayPoint.class" "$RUNNER_TEMP/v2list.txt" \
             || { echo "::error::Ce libv2ray.aar n'est pas celui de TCHIROMA (V2RayPoint absent)"; exit 1; }
           echo "Moteur V2Ray TCHIROMA pret"
-          unzip -l "$AAR" | grep -E "libgojni|geoip|geosite|V2RayPoint"
+          grep "libv2ray/" "$RUNNER_TEMP/v2list.txt"
+          unzip -l "$AAR" > "$RUNNER_TEMP/aarlist.txt"; grep -E "libgojni|geoip|geosite" "$RUNNER_TEMP/aarlist.txt"
           ls -lh android/app/libs/
       - name: Integrer le moteur VPN natif (sources Kotlin, manifest, gradle)
         run: |
