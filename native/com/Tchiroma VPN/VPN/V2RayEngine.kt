@@ -52,7 +52,14 @@ class V2RayEngine(private val service: VpnService) {
         if (txt.isEmpty()) throw IllegalStateException("Ce serveur n'a pas de configuration V2Ray.")
         val cfg: JSONObject = if (!txt.startsWith("{")) {
             if (!Libv2ray.isXrayURI(txt)) throw IllegalStateException("Lien V2Ray non reconnu (vless://, vmess://, trojan://, ss://).")
-            val ob = JSONObject(Libv2ray.getXrayOutboundFromURI(txt))
+            val conv = Libv2ray.getXrayOutboundFromURI(txt).trim()
+            val parsed: Any = if (conv.startsWith("[")) JSONArray(conv) else JSONObject(conv)
+            val ob: JSONObject = when {
+                parsed is JSONArray -> parsed.getJSONObject(0)
+                (parsed as JSONObject).has("outbounds") -> parsed.getJSONArray("outbounds").getJSONObject(0)
+                parsed.has("outbound") -> parsed.getJSONObject("outbound")
+                else -> parsed
+            }
             ob.put("tag", ob.optString("tag").ifEmpty { "proxy" })
             JSONObject()
                 .put("log", JSONObject().put("loglevel", "warning"))
