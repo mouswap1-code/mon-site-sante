@@ -19,7 +19,6 @@ on:
         options: [universel, leger, separes]
 permissions:
   contents: write
-env:
 jobs:
   build:
     runs-on: ubuntu-latest
