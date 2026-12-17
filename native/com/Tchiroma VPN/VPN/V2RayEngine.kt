@@ -33,6 +33,24 @@ class V2RayEngine(private val service: VpnService) {
     var socksPort = 10808
         private set
 
+    // Compteur de données : statistiques d'Xray sur les sorties « proxy » (pas direct / block / dns)
+    private val proxyTags = ArrayList<String>()
+    @Volatile var upBytes = 0L
+        private set
+    @Volatile var downBytes = 0L
+        private set
+
+    /** Ajoute au compteur ce qu'Xray a transporté depuis le dernier appel (queryStats remet à zéro). */
+    fun pollStats() {
+        val p = point ?: return
+        var u = 0L; var d = 0L
+        for (tag in proxyTags) {
+            try { u += maxOf(0L, p.queryStats(tag, "uplink")) } catch (_: Throwable) {}
+            try { d += maxOf(0L, p.queryStats(tag, "downlink")) } catch (_: Throwable) {}
+        }
+        upBytes += u; downBytes += d
+    }
+
     val isAlive: Boolean
         get() = try {
             point?.getIsRunning() == true && (process?.let { isRunning(it) } ?: true)
@@ -44,7 +62,7 @@ class V2RayEngine(private val service: VpnService) {
 
     /**
      * Prépare la config comme TCHIROMA (V2Utilities.parseV2rayJsonFile) :
-     * JSON complet gardé tel quel, port SOCKS lu dans les inbounds, « policy » / « stats » retirés.
+     * JSON complet gardé tel quel, port SOCKS lu dans les inbounds ; « stats » / « policy » activés pour le compteur.
      * Un lien vless:// vmess:// trojan:// ss:// est converti par Xray lui-même.
      */
     private fun prepare(raw: String): Pair<String, String> {
@@ -101,8 +119,21 @@ class V2RayEngine(private val service: VpnService) {
             if (s != null) domain = s.optString("address") + ":" + s.optString("port")
         } catch (_: Throwable) {}
 
-        cfg.remove("policy")
-        cfg.remove("stats")
+        // Statistiques activées pour le compteur (la config d'origine est remplacée sur ce point)
+        proxyTags.clear()
+        val obs = cfg.optJSONArray("outbounds") ?: JSONArray()
+        for (i in 0 until obs.length()) {
+            val ob = obs.optJSONObject(i) ?: continue
+            val proto = ob.optString("protocol")
+            if (proto == "freedom" || proto == "blackhole" || proto == "dns" || proto == "loopback") continue
+            var tag = ob.optString("tag")
+            if (tag.isEmpty()) { tag = if (i == 0) "proxy" else "proxy$i"; ob.put("tag", tag) }
+            if (!proxyTags.contains(tag)) proxyTags.add(tag)
+        }
+        cfg.put("stats", JSONObject())
+        cfg.put("policy", JSONObject()
+            .put("system", JSONObject()
+                .put("statsOutboundUplink", true).put("statsOutboundDownlink", true)))
         return cfg.toString() to domain
     }
 

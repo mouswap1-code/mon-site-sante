@@ -234,7 +234,13 @@ class TchiromaVpnService : VpnService() {
             tick++
             val st = try { TProxyService.TProxyGetStats() } catch (_: Throwable) { null }
             val sk = socks
-            if (sk != null) {
+            val ve = v2
+            if (ve != null) {
+                // Mode V2Ray : données réellement transportées par Xray
+                ve.pollStats()
+                VpnState.tx = ve.upBytes
+                VpnState.rx = ve.downBytes
+            } else if (sk != null) {
                 // Mode SSH : seulement les données réellement transportées
                 // (les paquets UDP que SSH ne peut pas porter ne sont pas comptés).
                 VpnState.tx = sk.upBytes.get()
@@ -301,7 +307,7 @@ class TchiromaVpnService : VpnService() {
         java.net.Socket().use { s ->
             s.soTimeout = 8000
             s.tcpNoDelay = true
-            s.connect(java.net.InetSocketAddress("127.0.0.1", SOCKS_PORT), 2000)
+            s.connect(java.net.InetSocketAddress("127.0.0.1", v2?.socksPort ?: SOCKS_PORT), 2000)
             val i = java.io.DataInputStream(s.getInputStream())
             val o = s.getOutputStream()
             val t0 = System.nanoTime()
