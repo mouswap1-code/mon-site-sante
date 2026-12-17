@@ -20,7 +20,6 @@ on:
 permissions:
   contents: write
 env:
-  SINGBOX_VERSION: '1.14.4'
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -51,23 +50,30 @@ jobs:
             case "$NAME" in [0-9]*|"") NAME="app_$NAME";; esac
             flutter create --platforms=android --project-name "$NAME" .
           fi
-      # Moteur Xray (V2Ray) : moteur principal pour les configs V2Ray, comme dans le projet TCHIROMA.
-      # sing-box reste en secours et gere Hysteria / TUIC.
-      - name: Construire le moteur Xray/V2Ray (libv2ray.aar)
+      # Moteur V2Ray de TCHIROMA : librairie libv2ray (Xray-core v25.10.15, API V2RayPoint).
+      # Telechargee telle quelle ; si le telechargement echoue, construite depuis la meme version.
+      - name: Moteur V2Ray TCHIROMA (libv2ray.aar v25.10.15)
         run: |
           mkdir -p android/app/libs
-          W="$RUNNER_TEMP/xraylib"
-          rm -rf "$W"
-          git clone --depth 1 https://github.com/2dust/AndroidLibXrayLite "$W"
-          cd "$W"
-          go install golang.org/x/mobile/cmd/gomobile@latest
-          export PATH="$PATH:$(go env GOPATH)/bin"
-          gomobile init
-          go get golang.org/x/mobile/bind golang.org/x/mobile/cmd/gomobile || true
-          go mod tidy -v
-          gomobile bind -v -target=android/arm,android/arm64 -androidapi 24 -trimpath -ldflags='-s -w -buildid= -checklinkname=0' -o "$GITHUB_WORKSPACE/android/app/libs/libv2ray.aar" ./ \
-            || { echo "::error::Moteur Xray non construit : relance le build"; exit 1; }
-          ls -lh "$GITHUB_WORKSPACE/android/app/libs/"
+          AAR="$GITHUB_WORKSPACE/android/app/libs/libv2ray.aar"
+          if curl -fL --retry 3 -o "$AAR" https://github.com/2dust/AndroidLibXrayLite/releases/download/v25.10.15/libv2ray.aar \
+             && unzip -l "$AAR" | grep -q "classes.jar"; then
+            echo "libv2ray.aar telechargee"
+          else
+            echo "Telechargement impossible : construction depuis les sources v25.10.15"
+            rm -f "$AAR"
+            W="$RUNNER_TEMP/xraylib"; rm -rf "$W"
+            git clone --depth 1 --branch v25.10.15 https://github.com/2dust/AndroidLibXrayLite "$W"
+            cd "$W"
+            go install golang.org/x/mobile/cmd/gomobile@latest
+            export PATH="$PATH:$(go env GOPATH)/bin"
+            gomobile init
+            go mod tidy -v
+            gomobile bind -v -target=android/arm,android/arm64 -androidapi 24 -trimpath -ldflags='-s -w -buildid= -checklinkname=0' -o "$AAR" ./ \
+              || { echo "::error::Moteur V2Ray non obtenu : relance le build"; exit 1; }
+          fi
+          unzip -l "$AAR" | grep -E "libgojni|geoip|geosite" || true
+          ls -lh android/app/libs/
       - name: Integrer le moteur VPN natif (sources Kotlin, manifest, gradle)
         run: |
           set -e
@@ -123,8 +129,8 @@ jobs:
           t = re.sub(r"minSdk(Version)?\s*=?\s*(flutter\.minSdkVersion|\d+)", "minSdk = 24" if kts else "minSdkVersion 24", t, count=1)
           # Bibliotheques natives COMPRESSEES dans l'APK (Xray ~65 Mo -> ~20 Mo).
           # Les ABI sont choisies au build avec --split-per-abi (pas d'abiFilters : conflit).
-          # libsingbox.so est un executable (pas une vraie bibliotheque) : on ne le "strip" pas.
-          pk = 'packaging { jniLibs { useLegacyPackaging = true; keepDebugSymbols += "**/libsingbox.so" } }' if kts else "packagingOptions { jniLibs { useLegacyPackaging true; keepDebugSymbols += '**/libsingbox.so' } }"
+          # libv2ray.so (tun2socks) est un executable (pas une vraie bibliotheque) : on ne le "strip" pas.
+          pk = 'packaging { jniLibs { useLegacyPackaging = true; keepDebugSymbols += "**/libv2ray.so" } }' if kts else "packagingOptions { jniLibs { useLegacyPackaging true; keepDebugSymbols += '**/libv2ray.so' } }"
           t = t.replace("android {", "android {\n    " + pk, 1)
           # Pas d'analyse "lint" en release : celle d'image_picker plante avec Java 17
           ln = "lint { checkReleaseBuilds = false; abortOnError = false }" if kts else "lint { checkReleaseBuilds false; abortOnError false }"
@@ -166,37 +172,17 @@ jobs:
           echo "Table JNI de hev (doit correspondre a TProxyService.kt) :"; grep -n "TProxy" jni/hev-socks5-tunnel/src/hev-jni.c || true
           "$ANDROID_NDK_HOME/ndk-build" NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk APP_ABI="arm64-v8a armeabi-v7a" APP_PLATFORM=android-24 NDK_LIBS_OUT="$GITHUB_WORKSPACE/android/app/src/main/jniLibs" APP_CFLAGS="-O3 -DPKGNAME=com/tchiroma/vpn -DCLSNAME=TProxyService"
           ls -R "$GITHUB_WORKSPACE/android/app/src/main/jniLibs"
-      # ---- Moteur sing-box (VLESS, VMess, Trojan, Shadowsocks, Hysteria 1/2, TUIC...) ----
-      # Version figee : le format de config change entre versions majeures.
-      - name: Telecharger les sources sing-box
-        id: sbsrc
+      # tun2socks de TCHIROMA (fait passer le TUN vers le SOCKS du moteur V2Ray)
+      - name: Ajouter tun2socks V2Ray (TCHIROMA)
         run: |
-          rm -rf "$RUNNER_TEMP/sing-box"
-          git clone --depth 1 --branch "v${{ env.SINGBOX_VERSION }}" https://github.com/SagerNet/sing-box "$RUNNER_TEMP/sing-box"
-      - uses: actions/setup-go@v5
-        if: steps.sbsrc.outcome == 'success'
-        with:
-          go-version-file: ${{ runner.temp }}/sing-box/go.mod
-          cache: false
-      - name: Construire sing-box (libsingbox.so, arm64 + arm32)
-        if: steps.sbsrc.outcome == 'success'
-        run: |
-          # sing-box est maintenant le SEUL moteur V2Ray : s'il ne se construit pas, le build s'arrete
-          # (mieux qu'un APK qui ne se connecte pas).
-          OUT="$GITHUB_WORKSPACE/android/app/src/main/jniLibs"
-          (
-            set -e
-            cd "$RUNNER_TEMP/sing-box"
-            TC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-            TAGS="with_quic,with_utls"
-            LD="-s -w -buildid= -checklinkname=0 -X github.com/sagernet/sing-box/constant.Version=${{ env.SINGBOX_VERSION }}"
-            mkdir -p "$OUT/arm64-v8a" "$OUT/armeabi-v7a"
-            CGO_ENABLED=1 GOOS=android GOARCH=arm64 CC="$TC/aarch64-linux-android24-clang" \
-              go build -v -trimpath -tags "$TAGS" -ldflags "$LD" -o "$OUT/arm64-v8a/libsingbox.so" ./cmd/sing-box
-            CGO_ENABLED=1 GOOS=android GOARCH=arm GOARM=7 CC="$TC/armv7a-linux-androideabi24-clang" \
-              go build -v -trimpath -tags "$TAGS" -ldflags "$LD" -o "$OUT/armeabi-v7a/libsingbox.so" ./cmd/sing-box
-          ) || { echo "::error::sing-box non construit : relance le build"; exit 1; }
-          ls -lh "$OUT"/*/ || true
+          set -e
+          for abi in arm64-v8a armeabi-v7a; do
+            src="native/tun2socks/libv2ray-$abi.so"
+            [ -f "$src" ] || { echo "::error::$src manquant : ajoute les 2 fichiers tun2socks dans native/tun2socks/"; exit 1; }
+            mkdir -p "android/app/src/main/jniLibs/$abi"
+            cp "$src" "android/app/src/main/jniLibs/$abi/libv2ray.so"
+          done
+          ls -l android/app/src/main/jniLibs/*/
       - name: Appliquer l'icone FlutterForge
         run: |
           if [ -d .forge/icon/res ]; then cp -r .forge/icon/res/. android/app/src/main/res/; fi
