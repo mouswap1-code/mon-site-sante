@@ -39,6 +39,9 @@ class V2RayEngine(private val service: VpnService) {
         private set
     @Volatile var downBytes = 0L
         private set
+    /** Vrai si plusieurs serveurs tournent en rotation (le plus rapide est choisi). */
+    var rotation = false
+        private set
 
     /** Ajoute au compteur ce qu'Xray a transporté depuis le dernier appel (queryStats remet à zéro). */
     fun pollStats() {
@@ -60,56 +63,73 @@ class V2RayEngine(private val service: VpnService) {
 
     // ---------------------------------------------------------------- config
 
+    /** Un lien vless:// vmess:// trojan:// ss:// converti en outbound par Xray lui-même. */
+    private fun linkToOutbound(link: String, tag: String): JSONObject {
+        if (!Libv2ray.isXrayURI(link)) throw IllegalStateException("Lien V2Ray non reconnu (vless://, vmess://, trojan://, ss://) : ${link.take(12)}…")
+        val conv = Libv2ray.getXrayOutboundFromURI(link).trim()
+        val parsed: Any = if (conv.startsWith("[")) JSONArray(conv) else JSONObject(conv)
+        val ob: JSONObject = when {
+            parsed is JSONArray -> parsed.getJSONObject(0)
+            (parsed as JSONObject).has("outbounds") -> parsed.getJSONArray("outbounds").getJSONObject(0)
+            parsed.has("outbound") -> parsed.getJSONObject("outbound")
+            else -> parsed
+        }
+        ob.put("tag", tag)
+        return ob
+    }
+
     /**
      * Prépare la config comme TCHIROMA (V2Utilities.parseV2rayJsonFile) :
-     * JSON complet gardé tel quel, port SOCKS lu dans les inbounds ; « stats » / « policy » activés pour le compteur.
-     * Un lien vless:// vmess:// trojan:// ss:// est converti par Xray lui-même.
+     * JSON complet gardé tel quel, port SOCKS lu dans les inbounds.
+     * En plus pour KAMER :
+     *  - plusieurs liens (un par ligne) = ROTATION : Xray teste chaque serveur et prend le plus rapide,
+     *    et bascule tout seul si l'un tombe (balancer « leastPing » + burstObservatory) ;
+     *  - DNS instantané (FakeDNS) : plus d'aller-retour vers le serveur pour chaque nom de site ;
+     *  - IPv4 seulement (pas de fuite IPv6) ;
+     *  - « stats » / « policy » activés pour le compteur.
      */
-    private fun prepare(raw: String): Pair<String, String> {
+    /**
+     * tuned = true  : réglages KAMER pour une vidéo fluide (leastLoad, QUIC coupé, gros tampons, logs réduits).
+     * tuned = false : réglages d'origine, utilisés seulement si la version d'Xray refuse les nouveaux.
+     */
+    private fun prepare(raw: String, tuned: Boolean = true): Pair<String, String> {
         val txt = raw.trim()
         if (txt.isEmpty()) throw IllegalStateException("Ce serveur n'a pas de configuration V2Ray.")
         val cfg: JSONObject = if (!txt.startsWith("{")) {
-            if (!Libv2ray.isXrayURI(txt)) throw IllegalStateException("Lien V2Ray non reconnu (vless://, vmess://, trojan://, ss://).")
-            val conv = Libv2ray.getXrayOutboundFromURI(txt).trim()
-            val parsed: Any = if (conv.startsWith("[")) JSONArray(conv) else JSONObject(conv)
-            val ob: JSONObject = when {
-                parsed is JSONArray -> parsed.getJSONObject(0)
-                (parsed as JSONObject).has("outbounds") -> parsed.getJSONArray("outbounds").getJSONObject(0)
-                parsed.has("outbound") -> parsed.getJSONObject("outbound")
-                else -> parsed
-            }
-            ob.put("tag", ob.optString("tag").ifEmpty { "proxy" })
+            val links = txt.lines()
+                .flatMap { it.trim().split(Regex("\\s+(?=[a-zA-Z0-9]+://)")) }
+                .map { it.trim() }
+                .filter { it.contains("://") }
+            if (links.isEmpty()) throw IllegalStateException("Lien V2Ray non reconnu (vless://, vmess://, trojan://, ss://).")
+            val outs = JSONArray()
+            links.forEachIndexed { i, l -> outs.put(linkToOutbound(l, if (i == 0) "proxy" else "proxy${i + 1}")) }
+            outs.put(JSONObject().put("protocol", "freedom").put("tag", "direct"))
             JSONObject()
                 .put("log", JSONObject().put("loglevel", "warning"))
                 .put("inbounds", JSONArray())
-                .put("outbounds", JSONArray().put(ob).put(JSONObject().put("protocol", "freedom").put("tag", "direct")))
+                .put("outbounds", outs)
         } else {
             try { JSONObject(txt) } catch (e: Throwable) { throw IllegalStateException("JSON V2Ray invalide : ${e.message}") }
         }
 
         // Port SOCKS des inbounds (comme TCHIROMA) ; s'il n'y en a pas, on en ajoute un.
-        var inbounds = cfg.optJSONArray("inbounds")
-        if (inbounds == null) { inbounds = JSONArray(); cfg.put("inbounds", inbounds) }
-        var found = false
+        val inbounds: JSONArray = cfg.optJSONArray("inbounds") ?: JSONArray().also { cfg.put("inbounds", it) }
+        var foundSocks: JSONObject? = null
         for (i in 0 until inbounds.length()) {
             val ib = inbounds.optJSONObject(i) ?: continue
-            if (ib.optString("protocol") == "socks") {
-                socksPort = ib.optInt("port", 10808)
-                found = true
-                break
-            }
+            if (ib.optString("protocol") == "socks") { foundSocks = ib; break }
         }
-        if (!found) {
-            socksPort = 10808
-            inbounds.put(JSONObject()
-                .put("tag", "socks")
-                .put("port", socksPort)
-                .put("listen", "127.0.0.1")
-                .put("protocol", "socks")
-                .put("settings", JSONObject().put("auth", "noauth").put("udp", true).put("userLevel", 8))
-                .put("sniffing", JSONObject().put("enabled", true)
-                    .put("destOverride", JSONArray().put("http").put("tls"))))
-        }
+        val socks: JSONObject = foundSocks ?: JSONObject()
+            .put("port", 10808)
+            .put("listen", "127.0.0.1")
+            .put("protocol", "socks")
+            .put("settings", JSONObject().put("auth", "noauth").put("udp", true).put("userLevel", 8))
+            .also { inbounds.put(it) }
+        socksPort = socks.optInt("port", 10808)
+        val socksTag = socks.optString("tag").ifEmpty { "socks" }
+        socks.put("tag", socksTag)
+        val sst = socks.optJSONObject("settings") ?: JSONObject().also { socks.put("settings", it) }
+        sst.put("udp", true) // indispensable : le DNS et l'UDP des applis passent par là
 
         // Adresse du serveur (setDomainName de TCHIROMA)
         var domain = ""
@@ -119,28 +139,206 @@ class V2RayEngine(private val service: VpnService) {
             if (s != null) domain = s.optString("address") + ":" + s.optString("port")
         } catch (_: Throwable) {}
 
-        // Statistiques activées pour le compteur (la config d'origine est remplacée sur ce point)
+        val obs = cfg.optJSONArray("outbounds") ?: JSONArray().also { cfg.put("outbounds", it) }
+        val routing = cfg.optJSONObject("routing") ?: JSONObject().also { cfg.put("routing", it) }
+        if (!routing.has("domainStrategy")) routing.put("domainStrategy", "AsIs")
+        val rules = routing.optJSONArray("rules") ?: JSONArray().also { routing.put("rules", it) }
+
+        // Options KAMER facultatives dans le JSON : "kamer": { "rotation": "leastPing" | "roundRobin" | "random" | "off" }
+        val kOpts = cfg.optJSONObject("kamer"); cfg.remove("kamer"); cfg.remove("remarks")
+        // leastLoad : choisit les serveurs les plus RÉGULIERS (ping moyen + écart), pas seulement
+        // le plus rapide à un instant donné → beaucoup moins de bascules en pleine vidéo.
+        val strategy = kOpts?.optString("rotation")?.trim()?.ifEmpty { null } ?: if (tuned) "leastLoad" else "leastPing"
+        // Nombre de meilleurs serveurs utilisés en même temps (les connexions sont réparties entre eux)
+        val expected = (kOpts?.optInt("expected", 2) ?: 2).coerceAtLeast(1)
+        // Couper QUIC (UDP 443) : YouTube / Chrome repassent en TCP, bien plus stable dans un tunnel TCP
+        val blockQuic = tuned && (kOpts?.optBoolean("blockQuic", true) ?: true)
+        val observed = ArrayList<String>()
+
+        // ROTATION DES PROXYS EN CHAÎNE (scripts du type Trojan_Main -> moodyibr1, moodyibr2 … moodyibr11) :
+        // Xray ne sait chaîner qu'UN proxy par sortie. On crée donc une copie de la sortie principale
+        // par proxy (Trojan_Main-1 -> moodyibr1, Trojan_Main-2 -> moodyibr2 …) et un balancer les fait tourner.
+        rotation = false
+        if (strategy != "off") {
+            val snapshot = (0 until obs.length()).mapNotNull { obs.optJSONObject(it) }
+            for (main in snapshot) {
+                val mainTag = main.optString("tag")
+                if (mainTag.isEmpty()) continue
+                val ps = main.optJSONObject("proxySettings")
+                val so = main.optJSONObject("streamSettings")?.optJSONObject("sockopt")
+                val chain = ps?.optString("tag")?.ifEmpty { null } ?: so?.optString("dialerProxy")?.ifEmpty { null } ?: continue
+                val base = chain.trimEnd { it.isDigit() }
+                if (base == chain || base.isEmpty()) continue
+                val re = Regex("^" + Regex.escape(base) + "(\\d+)$")
+                val group = snapshot
+                    .filter { re.matches(it.optString("tag")) && it.optString("protocol") in listOf("http", "socks") }
+                    .sortedBy { re.find(it.optString("tag"))!!.groupValues[1].toInt() }
+                if (group.size < 2) continue
+                val clones = ArrayList<String>()
+                group.forEachIndexed { k, px ->
+                    val c = JSONObject(main.toString())
+                    val ct = "$mainTag-${k + 1}"
+                    c.put("tag", ct)
+                    if (ps != null) c.getJSONObject("proxySettings").put("tag", px.optString("tag"))
+                    else c.getJSONObject("streamSettings").getJSONObject("sockopt").put("dialerProxy", px.optString("tag"))
+                    obs.put(c)
+                    clones.add(ct)
+                }
+                val balTag = "kamer-rot-$mainTag"
+                val bals = routing.optJSONArray("balancers") ?: JSONArray().also { routing.put("balancers", it) }
+                val sel = JSONArray(); clones.forEach { sel.put(it) }
+                bals.put(JSONObject()
+                    .put("tag", balTag)
+                    .put("selector", sel)
+                    .put("strategy", strategyJson(strategy, expected, tuned))
+                    .put("fallbackTag", clones[0]))
+                // Les règles qui envoyaient vers la sortie principale passent par la rotation
+                var used = false
+                for (i in 0 until rules.length()) {
+                    val r = rules.optJSONObject(i) ?: continue
+                    if (r.optString("outboundTag") == mainTag) { r.remove("outboundTag"); r.put("balancerTag", balTag); used = true }
+                }
+                if (!used && obs.optJSONObject(0)?.optString("tag") == mainTag) {
+                    rules.put(JSONObject().put("type", "field").put("network", "tcp,udp").put("balancerTag", balTag))
+                }
+                observed.addAll(clones)
+                rotation = true
+            }
+        }
+
+        // Sorties « proxy » comptées. Les proxys qui servent seulement de relais (proxySettings / dialerProxy)
+        // ne sont PAS comptés, sinon les mêmes données seraient comptées deux fois.
+        val relays = HashSet<String>()
+        for (i in 0 until obs.length()) {
+            val ob = obs.optJSONObject(i) ?: continue
+            ob.optJSONObject("proxySettings")?.optString("tag")?.let { if (it.isNotEmpty()) relays.add(it) }
+            ob.optJSONObject("streamSettings")?.optJSONObject("sockopt")?.optString("dialerProxy")?.let { if (it.isNotEmpty()) relays.add(it) }
+        }
         proxyTags.clear()
-        val obs = cfg.optJSONArray("outbounds") ?: JSONArray()
         for (i in 0 until obs.length()) {
             val ob = obs.optJSONObject(i) ?: continue
             val proto = ob.optString("protocol")
             if (proto == "freedom" || proto == "blackhole" || proto == "dns" || proto == "loopback") continue
             var tag = ob.optString("tag")
-            if (tag.isEmpty()) { tag = if (i == 0) "proxy" else "proxy$i"; ob.put("tag", tag) }
+            if (tag.isEmpty()) { tag = if (i == 0) "proxy" else "proxy${i + 1}"; ob.put("tag", tag) }
+            if (tag in relays) continue
             if (!proxyTags.contains(tag)) proxyTags.add(tag)
         }
+
+        // ROTATION SIMPLE : plusieurs liens / plusieurs serveurs, sans règles de routage à respecter.
+        val hadRules = rules.length() > 0
+        val bal = routing.optJSONArray("balancers")
+        if (!rotation && strategy != "off" && proxyTags.size >= 2 && !hadRules && (bal == null || bal.length() == 0)) {
+            val sel = JSONArray(); proxyTags.forEach { sel.put(it) }
+            routing.put("balancers", JSONArray().put(JSONObject()
+                .put("tag", "kamer-rotation")
+                .put("selector", sel)
+                .put("strategy", strategyJson(strategy, expected, tuned))
+                .put("fallbackTag", proxyTags[0])))
+            rules.put(JSONObject().put("type", "field").put("network", "tcp,udp").put("balancerTag", "kamer-rotation"))
+            observed.addAll(proxyTags)
+            rotation = true
+        }
+        if (observed.isNotEmpty()) {
+            // Xray teste chaque chemin une fois par minute (quelques Ko) : les morts sont écartés,
+            // et en « leastPing » le plus rapide est choisi.
+            // Réglé : test toutes les 30 s, on garde les 4 derniers résultats → un relais qui meurt
+            // est écarté en ~30-60 s au lieu de 1-2 min, sans faire sauter un bon serveur sur un seul raté.
+            cfg.remove("observatory")
+            val subj = JSONArray(); observed.forEach { subj.put(it) }
+            cfg.put("burstObservatory", JSONObject()
+                .put("subjectSelector", subj)
+                .put("pingConfig", JSONObject()
+                    .put("destination", "https://www.gstatic.com/generate_204")
+                    .put("interval", if (tuned) "30s" else "1m")
+                    .put("sampling", if (tuned) 4 else 2)
+                    .put("timeout", if (tuned) "6s" else "8s")))
+        }
+
+        // QUIC coupé (avant les autres règles, juste après la règle DNS ajoutée plus bas)
+        if (blockQuic) {
+            if ((0 until obs.length()).none { obs.optJSONObject(it)?.optString("tag") == "kamer-block" }) {
+                obs.put(JSONObject().put("protocol", "blackhole").put("tag", "kamer-block"))
+            }
+            prependRule(routing, JSONObject()
+                .put("type", "field").put("network", "udp").put("port", "443").put("outboundTag", "kamer-block"))
+        }
+
+        // DNS INSTANTANÉ (FakeDNS) : les applis reçoivent une réponse tout de suite,
+        // le vrai nom du site est envoyé au serveur avec la connexion (un aller-retour de moins).
+        if (!cfg.has("fakedns")) {
+            cfg.put("fakedns", JSONArray().put(JSONObject().put("ipPool", "198.18.0.0/15").put("poolSize", 65535)))
+            val dns = cfg.optJSONObject("dns") ?: JSONObject().also { cfg.put("dns", it) }
+            val old = dns.optJSONArray("servers") ?: JSONArray().put("1.1.1.1").put("8.8.8.8")
+            val servers = JSONArray().put("fakedns")
+            for (i in 0 until old.length()) { val v = old.opt(i); if (v != "fakedns") servers.put(v) }
+            dns.put("servers", servers)
+            if (!dns.has("queryStrategy")) dns.put("queryStrategy", "UseIPv4")
+            obs.put(JSONObject().put("protocol", "dns").put("tag", "dns-out"))
+            // Règle DNS en tout premier
+            prependRule(routing, JSONObject()
+                .put("type", "field").put("inboundTag", JSONArray().put(socksTag))
+                .put("port", "53").put("network", "udp").put("outboundTag", "dns-out"))
+            // Le sniffing retrouve le nom du site derrière l'adresse « fausse »
+            val sn = socks.optJSONObject("sniffing") ?: JSONObject().also { socks.put("sniffing", it) }
+            sn.put("enabled", true)
+            val dov = sn.optJSONArray("destOverride") ?: JSONArray()
+            val want = listOf("http", "tls", "quic", "fakedns")
+            val have = (0 until dov.length()).map { dov.optString(it) }
+            want.filter { it !in have }.forEach { dov.put(it) }
+            sn.put("destOverride", dov)
+            sn.put("routeOnly", false)
+        }
+
+        // Statistiques pour le compteur (les « levels » de la config sont gardés)
         cfg.put("stats", JSONObject())
-        cfg.put("policy", JSONObject()
-            .put("system", JSONObject()
-                .put("statsOutboundUplink", true).put("statsOutboundDownlink", true)))
+        val pol = cfg.optJSONObject("policy") ?: JSONObject().also { cfg.put("policy", it) }
+        val sys = pol.optJSONObject("system") ?: JSONObject().also { pol.put("system", it) }
+        sys.put("statsOutboundUplink", true).put("statsOutboundDownlink", true)
+
+        if (tuned) {
+            // TAMPONS : sur téléphone, Xray peut utiliser un tampon par connexion très petit,
+            // ce qui bride le téléchargement. On le fixe à 512 Ko (sauf si la config le donne déjà).
+            val levels = pol.optJSONObject("levels") ?: JSONObject().also { pol.put("levels", it) }
+            val userLevel = sst.optInt("userLevel", 0).toString()
+            for (lv in setOf("0", userLevel)) {
+                val l = levels.optJSONObject(lv) ?: JSONObject().also { levels.put(lv, it) }
+                if (!l.has("bufferSize")) l.put("bufferSize", 512)
+                if (!l.has("connIdle")) l.put("connIdle", 300)
+            }
+            // LOGS : « debug » / « info » et le journal d'accès ralentissent nettement Xray sur Android
+            val log = cfg.optJSONObject("log") ?: JSONObject().also { cfg.put("log", it) }
+            if (log.optString("loglevel") in listOf("", "debug", "info")) log.put("loglevel", "warning")
+            log.put("access", "none")
+            log.put("dnsLog", false)
+        }
         return cfg.toString() to domain
+    }
+
+    private fun strategyJson(type: String, expected: Int, tuned: Boolean): JSONObject {
+        val s = JSONObject().put("type", type)
+        if (tuned && type == "leastLoad") {
+            s.put("settings", JSONObject()
+                .put("expected", expected)   // les N serveurs les plus réguliers se partagent les connexions
+                .put("tolerance", 0.5)       // un relais qui rate plus d'1 test sur 2 est écarté
+                .put("baselines", JSONArray())
+                .put("costs", JSONArray()))
+        }
+        return s
+    }
+
+    /** Met une règle de routage en tête de liste. */
+    private fun prependRule(routing: JSONObject, rule: JSONObject) {
+        val old = routing.optJSONArray("rules") ?: JSONArray()
+        val n = JSONArray().put(rule)
+        for (i in 0 until old.length()) n.put(old.get(i))
+        routing.put("rules", n)
     }
 
     // ---------------------------------------------------------------- démarrage
 
     fun start(rawConfig: String) {
-        val (config, domain) = prepare(rawConfig)
+        var (config, domain) = prepare(rawConfig, tuned = true)
 
         // geoip.dat / geosite.dat (fournis par la librairie) copiés comme dans TCHIROMA
         val assetsPath = userAssetsPath()
@@ -161,7 +359,15 @@ class V2RayEngine(private val service: VpnService) {
         try {
             Libv2ray.testConfig(config)
         } catch (e: Throwable) {
-            throw IllegalStateException("Config V2Ray refusée : ${e.message ?: e.javaClass.simpleName}")
+            // Version d'Xray plus ancienne qui ne connaît pas un réglage : on repasse aux réglages d'origine
+            CrashReporter.step("config optimisée refusée (${e.message}), retour aux réglages d'origine")
+            val safe = prepare(rawConfig, tuned = false)
+            try {
+                Libv2ray.testConfig(safe.first)
+            } catch (e2: Throwable) {
+                throw IllegalStateException("Config V2Ray refusée : ${e2.message ?: e2.javaClass.simpleName}")
+            }
+            config = safe.first; domain = safe.second
         }
         val p = Libv2ray.newV2RayPoint(object : V2RayVPNServiceSupportsSet {
             override fun shutdown(): Long = 0
