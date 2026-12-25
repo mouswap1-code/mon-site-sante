@@ -125,7 +125,7 @@ class TchiromaVpnService : VpnService() {
                     s.start()
                 }
                 "v2ray" -> {
-                    // Moteur V2Ray de TCHIROMA (libv2ray + tun2socks)
+                    // Moteur V2Ray de TCHIROMA (libv2ray), relié au TUN par hev
                     val v = V2RayEngine(this)
                     v2 = v
                     v.start(j.opt("v2ray")?.toString() ?: "")
@@ -146,12 +146,35 @@ class TchiromaVpnService : VpnService() {
         }
     }
 
-    /** Interface VPN identique à TCHIROMA (V2Service.setup). */
+    /**
+     * Interface VPN du mode V2Ray.
+     * hev-socks5-tunnel (MTU 8500) relie le TUN au SOCKS local d'Xray : plus rapide et moins gourmand
+     * que badvpn. S'il ne démarre pas, on repasse à badvpn (MTU 1500), comme avant.
+     */
     private fun establishV2Tun(eng: V2RayEngine) {
+        try {
+            val pfd = buildV2Tun(8500)
+            startHev(pfd, "26.26.26.1", eng.socksPort)
+            // hev lit sa config dans son propre fil : on vérifie qu'il tourne toujours.
+            Thread.sleep(200)
+            if (!TProxyService.TProxyIsRunning()) throw IllegalStateException("hev s'est arrêté au démarrage")
+            return
+        } catch (e: Throwable) {
+            // Android a refusé le VPN : badvpn n'y changerait rien.
+            if (tun == null) throw e
+            CrashReporter.step("hev indisponible (${e.message ?: e.javaClass.simpleName}), retour à badvpn")
+            stopHev()
+            try { tun?.close() } catch (_: Throwable) {}
+            tun = null
+        }
+        eng.startTun2socks(buildV2Tun(1500))
+    }
+
+    private fun buildV2Tun(mtu: Int): ParcelFileDescriptor {
         CrashReporter.step("création de l'interface VPN (V2Ray)")
         val b = Builder()
             .setSession("KAMER VPN")
-            .setMtu(1500)
+            .setMtu(mtu)
             .addAddress("26.26.26.1", 30)
             .addRoute("0.0.0.0", 0)
             .addDnsServer("1.1.1.1")
@@ -161,7 +184,7 @@ class TchiromaVpnService : VpnService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) b.setMetered(false)
         val pfd = b.establish() ?: throw IllegalStateException("Android a refusé le VPN : un autre VPN est actif (NPV, etc.). Déconnectez-le, désactivez son « VPN permanent », puis réessayez.")
         tun = pfd
-        eng.startTun2socks(pfd)
+        return pfd
     }
 
     private fun describe(e: Throwable): String {
@@ -195,15 +218,20 @@ class TchiromaVpnService : VpnService() {
         val pfd = b.establish() ?: throw IllegalStateException("Android a refusé le VPN : un autre VPN est actif (NPV, etc.). Déconnectez-le, désactivez son « VPN permanent », puis réessayez.")
         tun = pfd
 
+        startHev(pfd, "198.18.0.1", SOCKS_PORT)
+    }
+
+    /** Lance hev-socks5-tunnel (TUN -> SOCKS local), pour les modes SSH et V2Ray. */
+    private fun startHev(pfd: ParcelFileDescriptor, ipv4: String, socksPort: Int) {
         val log = CrashReporter.hevLog() ?: File(filesDir, "hev.log")
         try { log.delete() } catch (_: Throwable) {}
         val conf = File(filesDir, "hev.yml")
         conf.writeText(
             "tunnel:\n" +
             "  mtu: 8500\n" +
-            "  ipv4: 198.18.0.1\n" +
+            "  ipv4: $ipv4\n" +
             "socks5:\n" +
-            "  port: $SOCKS_PORT\n" +
+            "  port: $socksPort\n" +
             "  address: 127.0.0.1\n" +
             "  udp: 'udp'\n" +
             "misc:\n" +
@@ -215,6 +243,12 @@ class TchiromaVpnService : VpnService() {
         if (!TProxyService.TProxyStartService(conf.absolutePath, pfd.fd))
             throw IllegalStateException("Le module tun2socks n'a pas pu démarrer.")
         hevStarted = true
+    }
+
+    private fun stopHev() {
+        if (!hevStarted) return
+        try { TProxyService.TProxyStopService() } catch (_: Throwable) {}
+        hevStarted = false
     }
 
     private fun monitor(my: Int) {
@@ -272,6 +306,10 @@ class TchiromaVpnService : VpnService() {
             val v = v2
             if (v != null && !v.isAlive) {
                 fail("Le moteur V2Ray s'est arrêté. Vérifiez la configuration du serveur.", my)
+                return
+            }
+            if (v != null && hevStarted && !TProxyService.TProxyIsRunning()) {
+                fail("Le module tun2socks s'est arrêté. Reconnectez-vous.", my)
                 return
             }
             val t = ssh
@@ -416,10 +454,7 @@ class TchiromaVpnService : VpnService() {
 
     @Synchronized
     private fun cleanup() {
-        if (hevStarted) {
-            try { TProxyService.TProxyStopService() } catch (_: Throwable) {}
-            hevStarted = false
-        }
+        stopHev()
         try { tun?.close() } catch (_: Throwable) {}
         tun = null
         try { socks?.stop() } catch (_: Throwable) {}
