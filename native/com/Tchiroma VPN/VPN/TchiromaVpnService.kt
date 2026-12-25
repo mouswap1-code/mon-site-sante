@@ -321,51 +321,24 @@ class TchiromaVpnService : VpnService() {
     }
 
     @Volatile private var pinging = false
+    private val tunnelPing = TunnelPing()
 
-    /**
-     * Vrai ping : une petite requête HTTP (réponse 204 vide) envoyée À TRAVERS le tunnel,
-     * comme le « délai réel » de v2rayNG. Mesure le temps aller-retour complet.
-     */
+    /** Ping à travers le tunnel, sur une connexion gardée ouverte (voir TunnelPing). */
     private fun startPing(my: Int) {
         if (pinging) return
         pinging = true
         Thread {
             try {
-                val ms = measurePing()
-                if (alive(my) && ms > 0) VpnState.pingMs = ms
+                val ms = tunnelPing.measure(v2?.socksPort ?: SOCKS_PORT)
+                if (alive(my)) VpnState.pingMs = ms
             } catch (_: Throwable) {
+                // Pas de réponse : l'écran affiche « — » au lieu d'une ancienne valeur.
+                if (alive(my)) VpnState.pingMs = 0
             } finally {
                 pinging = false
+                if (!alive(my)) tunnelPing.close()
             }
         }.also { it.isDaemon = true; it.start() }
-    }
-
-    private fun measurePing(): Int {
-        val host = "www.gstatic.com"
-        java.net.Socket().use { s ->
-            s.soTimeout = 8000
-            s.tcpNoDelay = true
-            s.connect(java.net.InetSocketAddress("127.0.0.1", v2?.socksPort ?: SOCKS_PORT), 2000)
-            val i = java.io.DataInputStream(s.getInputStream())
-            val o = s.getOutputStream()
-            val t0 = System.nanoTime()
-            o.write(byteArrayOf(5, 1, 0)); o.flush()
-            i.readFully(ByteArray(2))
-            val h = host.toByteArray()
-            o.write(byteArrayOf(5, 1, 0, 3, h.size.toByte()) + h + byteArrayOf(0, 80))
-            o.flush()
-            val r = ByteArray(4); i.readFully(r)
-            if (r[1].toInt() != 0) return -1
-            when (r[3].toInt()) {
-                1 -> i.readFully(ByteArray(6))
-                4 -> i.readFully(ByteArray(18))
-                3 -> i.readFully(ByteArray(i.readUnsignedByte() + 2))
-            }
-            o.write("GET /generate_204 HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n".toByteArray())
-            o.flush()
-            if (i.read() < 0) return -1 // premier octet de la réponse
-            return ((System.nanoTime() - t0) / 1_000_000).toInt().coerceIn(1, 9999)
-        }
     }
 
     private fun reconnectSsh(t: SshTunnel, my: Int): Boolean {
@@ -454,6 +427,7 @@ class TchiromaVpnService : VpnService() {
 
     @Synchronized
     private fun cleanup() {
+        tunnelPing.close()
         stopHev()
         try { tun?.close() } catch (_: Throwable) {}
         tun = null
@@ -480,5 +454,79 @@ class TchiromaVpnService : VpnService() {
     override fun onDestroy() {
         if (instance === this) instance = null
         super.onDestroy()
+    }
+}
+
+/**
+ * Aller-retour à travers le tunnel : téléphone -> serveur -> gstatic -> retour.
+ * La connexion est ouverte une fois puis réutilisée : le temps d'ouverture (TCP, TLS, WebSocket...)
+ * n'est donc pas compté, sinon le ping affiché serait plusieurs fois trop grand.
+ */
+internal class TunnelPing(private val host: String = "www.gstatic.com") {
+    @Volatile private var sock: java.net.Socket? = null
+    private var sockPort = 0
+
+    fun measure(port: Int): Int {
+        if (sock != null && port == sockPort) {
+            try { return roundTrip() } catch (_: Throwable) {} // connexion fermée : on en rouvre une
+        }
+        close()
+        try {
+            open(port)
+            roundTrip() // la première réponse paie l'ouverture du tunnel : on ne la compte pas
+            return roundTrip()
+        } catch (e: Throwable) {
+            close()
+            throw e
+        }
+    }
+
+    fun close() {
+        val s = sock
+        sock = null
+        try { s?.close() } catch (_: Throwable) {}
+    }
+
+    private fun open(port: Int) {
+        val s = java.net.Socket()
+        sock = s
+        sockPort = port
+        s.soTimeout = 8000
+        s.tcpNoDelay = true
+        s.connect(java.net.InetSocketAddress("127.0.0.1", port), 2000)
+        val i = java.io.DataInputStream(s.getInputStream())
+        val o = s.getOutputStream()
+        o.write(byteArrayOf(5, 1, 0)); o.flush()
+        i.readFully(ByteArray(2))
+        val h = host.toByteArray()
+        o.write(byteArrayOf(5, 1, 0, 3, h.size.toByte()) + h + byteArrayOf(0, 80)); o.flush()
+        val r = ByteArray(4); i.readFully(r)
+        if (r[1].toInt() != 0) throw java.io.IOException("SOCKS ${r[1]}")
+        when (r[3].toInt()) {
+            1 -> i.readFully(ByteArray(6))
+            4 -> i.readFully(ByteArray(18))
+            3 -> i.readFully(ByteArray(i.readUnsignedByte() + 2))
+        }
+    }
+
+    /** Une requête (réponse 204 vide) sur la connexion ouverte ; renvoie le temps en ms. */
+    private fun roundTrip(): Int {
+        val s = sock ?: throw java.io.IOException("fermé")
+        val i = s.getInputStream()
+        val t0 = System.nanoTime()
+        s.getOutputStream().run {
+            write("GET /generate_204 HTTP/1.1\r\nHost: $host\r\nConnection: keep-alive\r\n\r\n".toByteArray())
+            flush()
+        }
+        var ms = -1
+        var end = 0 // position dans la fin d'en-têtes \r\n\r\n
+        var n = 0
+        while (end < 4) {
+            val b = i.read()
+            if (b < 0 || ++n > 8192) throw java.io.IOException("réponse incomplète")
+            if (ms < 0) ms = ((System.nanoTime() - t0) / 1_000_000).toInt()
+            end = if (b == (if (end % 2 == 0) 13 else 10)) end + 1 else if (b == 13) 1 else 0
+        }
+        return ms.coerceIn(1, 9999)
     }
 }
