@@ -82,14 +82,14 @@ class V2RayEngine(private val service: VpnService) {
      * Prépare la config comme TCHIROMA (V2Utilities.parseV2rayJsonFile) :
      * JSON complet gardé tel quel, port SOCKS lu dans les inbounds.
      * En plus pour KAMER :
-     *  - plusieurs liens (un par ligne) = ROTATION : Xray teste chaque serveur et prend le plus rapide,
-     *    et bascule tout seul si l'un tombe (balancer « leastPing » + burstObservatory) ;
+     *  - plusieurs liens (un par ligne) : seul le premier est utilisé, sauf si la rotation est
+     *    demandée dans un JSON avec "kamer": { "rotation": "leastLoad" } ;
      *  - DNS instantané (FakeDNS) : plus d'aller-retour vers le serveur pour chaque nom de site ;
      *  - IPv4 seulement (pas de fuite IPv6) ;
      *  - « stats » / « policy » activés pour le compteur.
      */
     /**
-     * tuned = true  : réglages KAMER pour une vidéo fluide (leastLoad, QUIC coupé, gros tampons, logs réduits).
+     * tuned = true  : réglages KAMER pour une vidéo fluide (QUIC coupé, gros tampons, logs réduits).
      * tuned = false : réglages d'origine, utilisés seulement si la version d'Xray refuse les nouveaux.
      */
     private fun prepare(raw: String, tuned: Boolean = true): Pair<String, String> {
@@ -144,11 +144,11 @@ class V2RayEngine(private val service: VpnService) {
         if (!routing.has("domainStrategy")) routing.put("domainStrategy", "AsIs")
         val rules = routing.optJSONArray("rules") ?: JSONArray().also { routing.put("rules", it) }
 
-        // Options KAMER facultatives dans le JSON : "kamer": { "rotation": "leastPing" | "roundRobin" | "random" | "off" }
+        // Options KAMER facultatives dans le JSON : "kamer": { "rotation": "off" (défaut) | "leastLoad" | "leastPing" | "roundRobin" | "random" }
         val kOpts = cfg.optJSONObject("kamer"); cfg.remove("kamer"); cfg.remove("remarks")
-        // leastLoad : choisit les serveurs les plus RÉGULIERS (ping moyen + écart), pas seulement
-        // le plus rapide à un instant donné → beaucoup moins de bascules en pleine vidéo.
-        val strategy = kOpts?.optString("rotation")?.trim()?.ifEmpty { null } ?: if (tuned) "leastLoad" else "leastPing"
+        // Rotation COUPÉE par défaut : tout le trafic passe par le premier serveur de la config.
+        // Pour la réactiver sur un serveur précis : "kamer": { "rotation": "leastLoad" } dans son JSON.
+        val strategy = kOpts?.optString("rotation")?.trim()?.ifEmpty { null } ?: "off"
         // Nombre de meilleurs serveurs utilisés en même temps (les connexions sont réparties entre eux)
         val expected = (kOpts?.optInt("expected", 2) ?: 2).coerceAtLeast(1)
         // Couper QUIC (UDP 443) : YouTube / Chrome repassent en TCP, bien plus stable dans un tunnel TCP
