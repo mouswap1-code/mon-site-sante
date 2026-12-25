@@ -89,7 +89,7 @@ class V2RayEngine(private val service: VpnService) {
      *  - « stats » / « policy » activés pour le compteur.
      */
     /**
-     * tuned = true  : réglages KAMER pour une vidéo fluide (gros tampons, logs réduits).
+     * tuned = true  : réglages KAMER pour une vidéo fluide (QUIC coupé, gros tampons, logs réduits).
      * tuned = false : réglages d'origine, utilisés seulement si la version d'Xray refuse les nouveaux.
      */
     private fun prepare(raw: String, tuned: Boolean = true): Pair<String, String> {
@@ -151,9 +151,8 @@ class V2RayEngine(private val service: VpnService) {
         val strategy = kOpts?.optString("rotation")?.trim()?.ifEmpty { null } ?: "off"
         // Nombre de meilleurs serveurs utilisés en même temps (les connexions sont réparties entre eux)
         val expected = (kOpts?.optInt("expected", 2) ?: 2).coerceAtLeast(1)
-        // QUIC (UDP 443) AUTORISÉ par défaut : Facebook et YouTube n'attendent plus une réponse qui ne vient pas.
-        // Si le serveur relaie mal l'UDP, le couper dans son JSON : "kamer": { "blockQuic": true }
-        val blockQuic = tuned && (kOpts?.optBoolean("blockQuic", false) ?: false)
+        // Couper QUIC (UDP 443) : YouTube / Chrome repassent en TCP, bien plus stable dans un tunnel TCP
+        val blockQuic = tuned && (kOpts?.optBoolean("blockQuic", true) ?: true)
         val observed = ArrayList<String>()
 
         // ROTATION DES PROXYS EN CHAÎNE (scripts du type Trojan_Main -> moodyibr1, moodyibr2 … moodyibr11) :
