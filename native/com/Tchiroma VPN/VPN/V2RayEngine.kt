@@ -25,6 +25,9 @@ import java.net.Socket
  *  - interface VPN identique : MTU 1500, 26.26.26.1/30, DNS 1.1.1.1 et 8.8.4.4.
  */
 class V2RayEngine(private val service: VpnService) {
+    private companion object {
+        const val MAX_BUFFER_KB = 64
+    }
 
     private val ctx: Context = service.applicationContext
     private var point: V2RayPoint? = null
@@ -89,7 +92,7 @@ class V2RayEngine(private val service: VpnService) {
      *  - « stats » / « policy » activés pour le compteur.
      */
     /**
-     * tuned = true  : réglages KAMER pour une vidéo fluide (QUIC coupé, gros tampons, logs réduits).
+     * tuned = true  : réglages KAMER pour une vidéo fluide (QUIC coupé, tampons limités, logs réduits).
      * tuned = false : réglages d'origine, utilisés seulement si la version d'Xray refuse les nouveaux.
      */
     private fun prepare(raw: String, tuned: Boolean = true): Pair<String, String> {
@@ -131,13 +134,8 @@ class V2RayEngine(private val service: VpnService) {
         val sst = socks.optJSONObject("settings") ?: JSONObject().also { socks.put("settings", it) }
         sst.put("udp", true) // indispensable : le DNS et l'UDP des applis passent par là
 
-        // Adresse du serveur (setDomainName de TCHIROMA)
-        var domain = ""
-        try {
-            val st = cfg.getJSONArray("outbounds").getJSONObject(0).getJSONObject("settings")
-            val s = st.optJSONArray("vnext")?.optJSONObject(0) ?: st.optJSONArray("servers")?.optJSONObject(0)
-            if (s != null) domain = s.optString("address") + ":" + s.optString("port")
-        } catch (_: Throwable) {}
+        // Adresse réellement jointe par le téléphone (setDomainName de TCHIROMA)
+        val domain = try { firstHop(cfg.getJSONArray("outbounds")) } catch (_: Throwable) { "" }
 
         val obs = cfg.optJSONArray("outbounds") ?: JSONArray().also { cfg.put("outbounds", it) }
         val routing = cfg.optJSONObject("routing") ?: JSONObject().also { cfg.put("routing", it) }
@@ -297,13 +295,14 @@ class V2RayEngine(private val service: VpnService) {
         sys.put("statsOutboundUplink", true).put("statsOutboundDownlink", true)
 
         if (tuned) {
-            // TAMPONS : sur téléphone, Xray peut utiliser un tampon par connexion très petit,
-            // ce qui bride le téléchargement. On le fixe à 512 Ko (sauf si la config le donne déjà).
+            // TAMPONS : 64 Ko par connexion au plus, même si la config demande davantage. Avec un gros
+            // tampon (10240 = 10 Mo), Xray continue de télécharger les vidéos en pause ou préchargées
+            // et prend le débit de la vidéo regardée.
             val levels = pol.optJSONObject("levels") ?: JSONObject().also { pol.put("levels", it) }
             val userLevel = sst.optInt("userLevel", 0).toString()
             for (lv in setOf("0", userLevel)) {
                 val l = levels.optJSONObject(lv) ?: JSONObject().also { levels.put(lv, it) }
-                if (!l.has("bufferSize")) l.put("bufferSize", 512)
+                if (l.optInt("bufferSize", -1) !in 0..MAX_BUFFER_KB) l.put("bufferSize", MAX_BUFFER_KB)
                 if (!l.has("connIdle")) l.put("connIdle", 300)
             }
             // LOGS : « debug » / « info » et le journal d'accès ralentissent nettement Xray sur Android
@@ -313,6 +312,24 @@ class V2RayEngine(private val service: VpnService) {
             log.put("dnsLog", false)
         }
         return cfg.toString() to domain
+    }
+
+    /**
+     * « adresse:port » de la première machine jointe. Avec un proxy devant le serveur
+     * (dialerProxy / proxySettings), c'est le PROXY et non le serveur final : la librairie garde
+     * l'IP de cette adresse en mémoire, sinon elle refait une recherche DNS à chaque connexion.
+     */
+    private fun firstHop(obs: JSONArray): String {
+        var ob = obs.getJSONObject(0)
+        for (depth in 0 until 5) {
+            val next = ob.optJSONObject("streamSettings")?.optJSONObject("sockopt")?.optString("dialerProxy")?.ifEmpty { null }
+                ?: ob.optJSONObject("proxySettings")?.optString("tag")?.ifEmpty { null }
+                ?: break
+            ob = (0 until obs.length()).mapNotNull { obs.optJSONObject(it) }.firstOrNull { it.optString("tag") == next } ?: break
+        }
+        val st = ob.getJSONObject("settings")
+        val s = st.optJSONArray("vnext")?.optJSONObject(0) ?: st.optJSONArray("servers")?.optJSONObject(0) ?: return ""
+        return s.optString("address") + ":" + s.optString("port")
     }
 
     private fun strategyJson(type: String, expected: Int, tuned: Boolean): JSONObject {
