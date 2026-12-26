@@ -62,6 +62,41 @@ jobs:
           unzip -l "$RUNNER_TEMP/v2classes.jar" > "$RUNNER_TEMP/v2list.txt"
           grep -q "libv2ray/V2RayPoint.class" "$RUNNER_TEMP/v2list.txt" \
             || { echo "::error::Ce libv2ray.aar n'est pas celui de TCHIROMA (V2RayPoint absent)"; exit 1; }
+          # APK plus petit : geoip.dat garde seulement les listes de KEEP (les autres pays sont enleves).
+          # Si une config utilise geoip:XX, ajoute XX dans KEEP. geosite.dat reste complet.
+          python3 - "$AAR" <<'PYGEO'
+          import os, sys, zipfile
+          KEEP = {"PRIVATE", "CM", "CN", "IR", "RU"}
+          def varint(b, i):
+              r = s = 0
+              while True:
+                  c = b[i]; i += 1
+                  r |= (c & 127) << s; s += 7
+                  if c < 128: return r, i
+          def keep_only(b):
+              out, i, found = b"", 0, set()
+              while i < len(b):
+                  start = i
+                  tag, i = varint(b, i)
+                  n, i = varint(b, i)
+                  body = b[i:i + n]; i += n
+                  if tag != 10 or body[0] != 10: raise ValueError("format geoip inconnu")
+                  ln, k = varint(body, 1)
+                  code = body[k:k + ln].decode().upper()
+                  if code in KEEP:
+                      out += b[start:i]; found.add(code)
+              if found != KEEP: raise ValueError("listes absentes : %s" % (KEEP - found))
+              return out
+          aar = sys.argv[1]; tmp = aar + ".tmp"
+          with zipfile.ZipFile(aar) as zi, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zo:
+              for e in zi.infolist():
+                  d = zi.read(e)
+                  if e.filename == "assets/geoip.dat":
+                      old = len(d); d = keep_only(d)
+                      print("geoip.dat : %d Ko -> %d Ko" % (old // 1024, len(d) // 1024))
+                  zo.writestr(e.filename, d)
+          os.replace(tmp, aar)
+          PYGEO
           echo "Moteur V2Ray TCHIROMA pret"
           grep "libv2ray/" "$RUNNER_TEMP/v2list.txt"
           unzip -l "$AAR" > "$RUNNER_TEMP/aarlist.txt"; grep -E "libgojni|geoip|geosite" "$RUNNER_TEMP/aarlist.txt"
@@ -147,8 +182,25 @@ jobs:
               else:
                   t = t.replace("android {", "android {\n    " + line, 1)
           i = t.index("buildTypes {")
-          off = 'isMinifyEnabled = false\n            isShrinkResources = false' if kts else 'minifyEnabled false\n            shrinkResources false'
-          t = t[:i] + t[i:].replace("release {", "release {\n            " + off, 1)
+          # R8 : enleve de l'APK le code Java/Kotlin et les images jamais utilises
+          on = 'isMinifyEnabled = true\n            isShrinkResources = true' if kts else 'minifyEnabled true\n            shrinkResources true'
+          t = t[:i] + t[i:].replace("release {", "release {\n            " + on, 1)
+          # Classes appelees par leur nom (Xray, hev, SSH) : R8 ne doit pas y toucher
+          open("android/app/proguard-rules.pro", "w").write("\n".join([
+              "-dontobfuscate",
+              "-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable",
+              "-keep class com.tchiroma.vpn.** { *; }",
+              "-keep class go.** { *; }",
+              "-keep class libv2ray.** { *; }",
+              "-keep class com.jcraft.jsch.** { *; }",
+              "-dontwarn com.jcraft.jsch.**",
+              "-dontwarn com.sun.jna.**",
+              "-dontwarn org.apache.logging.log4j.**",
+              "-dontwarn org.bouncycastle.**",
+              "-dontwarn org.ietf.jgss.**",
+              "-dontwarn org.newsclub.net.unix.**",
+              "-dontwarn org.slf4j.**",
+          ]) + "\n")
           deps = 'implementation("com.github.mwiede:jsch:0.2.20")' if kts else "implementation 'com.github.mwiede:jsch:0.2.20'"
           aar = ('implementation(files("libs/libv2ray.aar"))' if kts else "implementation files('libs/libv2ray.aar')") if os.path.exists("android/app/libs/libv2ray.aar") else ""
           t += "\ndependencies {\n    " + deps + "\n    " + aar + "\n}\n"
@@ -312,6 +364,10 @@ jobs:
             if flutter build apk --$MODE --obfuscate --split-debug-info=build/symbols $OPTS --build-number=${{ github.run_number }}; then break; fi
             if [ "$i" = 3 ]; then exit 1; fi
             echo "Echec du build (essai $i) : nouvel essai dans $((i*90)) s"; sleep $((i*90))
+            if [ "$i" = 2 ]; then
+              echo "::warning::Dernier essai SANS la reduction du code (R8) : l'APK sera plus lourd"
+              sed -i -E 's/(isMinifyEnabled|isShrinkResources) = true/\1 = false/; s/(minifyEnabled|shrinkResources) true/\1 false/' android/app/build.gradle*
+            fi
           done
           mkdir -p out
           N="KAMER-VPN-v${{ github.run_number }}"
@@ -325,7 +381,15 @@ jobs:
                mkdir -p rel && cp "out/$N.apk" rel/KAMER-VPN.apk ;;
           esac
           ls -lh out/
-          echo "Contenu natif de l'APK :"; unzip -l out/*.apk | grep '\.so$' || true
+          echo "Ce qui pese le plus dans l'APK (taille compressee) :"
+          python3 - out/*.apk <<'PYSIZE'
+          import sys, zipfile
+          for a in sys.argv[1:]:
+              z = zipfile.ZipFile(a).infolist()
+              print("== %s : %.1f Mo" % (a, sum(e.compress_size for e in z) / 1048576))
+              for e in sorted(z, key=lambda e: -e.compress_size)[:20]:
+                  print("%7.2f Mo  %s" % (e.compress_size / 1048576, e.filename))
+          PYSIZE
       - name: Envoyer l'APK (Artifacts)
         uses: actions/upload-artifact@v4
         with:
