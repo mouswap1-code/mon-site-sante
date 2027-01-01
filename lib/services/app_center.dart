@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../config/app_info.dart';
 import 'security_service.dart';
 import 'supabase_service.dart';
 
@@ -136,6 +137,8 @@ class AppCenter extends ChangeNotifier {
     latestName = m['latest_name'] as String?;
     updateUrl = m['update_url'] as String?;
     updateMessage = m['update_message'] as String?;
+    final w = m['whatsapp_url'] as String?;
+    if (w != null && w.trim().isNotEmpty) AppInfo.whatsappUrl = w.trim();
     securityLevel = (m['security_level'] as num?)?.toInt() ?? securityLevel;
     security?.level = securityLevel;
   }
