@@ -5,7 +5,7 @@ import 'package:flutter/services.dart';
 /// Modifiez ce fichier pour changer le nom ou les liens partout dans l'appli.
 class AppInfo {
   static const String name = 'KAMER VPN';
-  static const String developer = 'Moustapha';
+  static const String developer = 'WAP';
   static const String version = '1.0.0';
 
   static const String whatsappUrl =
@@ -27,6 +27,18 @@ class AppInfo {
           ),
         );
       }
+    }
+  }
+
+  /// Télécharge la mise à jour et lance l'installation, sans passer par le navigateur.
+  /// Le téléchargement se fait via le gestionnaire Android (reprise automatique
+  /// sur mauvaise connexion) ; l'installation démarre toute seule à la fin.
+  static Future<bool> downloadAndInstall(String url) async {
+    try {
+      final ok = await _channel.invokeMethod<bool>('downloadAndInstall', {'url': url});
+      return ok ?? false;
+    } catch (_) {
+      return false;
     }
   }
 }
