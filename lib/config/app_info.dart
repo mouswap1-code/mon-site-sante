@@ -11,7 +11,7 @@ class AppInfo {
   /// Lien de la chaîne WhatsApp. Valeur par défaut ; elle est remplacée au
   /// démarrage par celle définie dans le panel (app_config → whatsapp_url).
   static String whatsappUrl =
-      'https://whatsapp.com/channel/0029Vb9uwwJ4o7qQ86ers043';
+      'https://whatsapp.com/channel/0029VbESLqQE50UrnwABYe1w';
   static const String telegramUrl = 'https://t.me/moustvpn';
 
   static const MethodChannel _channel = MethodChannel('com.tchiroma.vpn/engine');
