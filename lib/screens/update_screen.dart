@@ -18,6 +18,7 @@ class UpdateRequiredScreen extends StatefulWidget {
 
 class _UpdateRequiredScreenState extends State<UpdateRequiredScreen> {
   bool _checking = false;
+  bool _downloading = false;
 
   Future<void> _retry() async {
     setState(() => _checking = true);
@@ -25,13 +26,38 @@ class _UpdateRequiredScreenState extends State<UpdateRequiredScreen> {
     if (mounted) setState(() => _checking = false);
   }
 
+  /// Télécharge et installe la mise à jour directement dans l'application.
+  Future<void> _startUpdate() async {
+    final c = widget.appCenter;
+    final url = c.updateUrl ?? AppInfo.telegramUrl;
+    setState(() => _downloading = true);
+    final ok = await AppInfo.downloadAndInstall(url);
+    if (!mounted) return;
+    if (ok) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Téléchargement lancé. L\'installation démarrera toute seule — suivez la barre de notification.'),
+        duration: Duration(seconds: 6),
+      ));
+      // On laisse _downloading à true : le téléchargement continue en arrière-plan.
+    } else {
+      setState(() => _downloading = false);
+      // Repli : ouvrir le lien dans le navigateur si le téléchargement in-app échoue.
+      await AppInfo.openLink(context, url);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = widget.appCenter;
-    final url = c.updateUrl ?? AppInfo.telegramUrl;
+    final rawUrl = c.updateUrl;
+    // Mode « indisponible » : aucun lien de téléchargement défini dans le panel.
+    final maintenance = rawUrl == null || rawUrl.trim().isEmpty;
+    final defaultMsg = maintenance
+        ? 'Service temporairement indisponible. Merci de réessayer plus tard.'
+        : 'Une nouvelle version de KAMER VPN est disponible. Cette version n\'est plus prise en charge : '
+            'installez la mise à jour pour continuer à vous connecter.';
     final msg = (c.updateMessage == null || c.updateMessage!.trim().isEmpty)
-        ? 'Une nouvelle version de KAMER VPN est disponible. Cette version n\'est plus prise en charge : '
-            'installez la mise à jour pour continuer à vous connecter.'
+        ? defaultMsg
         : c.updateMessage!;
 
     return Scaffold(
@@ -48,7 +74,7 @@ class _UpdateRequiredScreenState extends State<UpdateRequiredScreen> {
                   const KvLogo(width: 92),
                   const SizedBox(height: 22),
                   KvGoldText(
-                    'MISE À JOUR\nOBLIGATOIRE',
+                    maintenance ? 'INDISPONIBLE' : 'MISE À JOUR\nOBLIGATOIRE',
                     textAlign: TextAlign.center,
                     style: const TextStyle(fontFamily: Kv.cinzel, fontSize: 24, fontWeight: FontWeight.w700, letterSpacing: 1.5, height: 1.25),
                   ),
@@ -59,7 +85,8 @@ class _UpdateRequiredScreenState extends State<UpdateRequiredScreen> {
                     child: Column(
                       children: [
                         Text(msg, textAlign: TextAlign.center, style: Kv.t(14, color: Kv.text)),
-                        const SizedBox(height: 14),
+                        if (!maintenance) const SizedBox(height: 14),
+                        if (!maintenance)
                         Row(
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
@@ -72,6 +99,7 @@ class _UpdateRequiredScreenState extends State<UpdateRequiredScreen> {
                     ),
                   ),
                   const SizedBox(height: 20),
+                  if (!maintenance)
                   SizedBox(
                     width: double.infinity,
                     height: 54,
@@ -81,13 +109,13 @@ class _UpdateRequiredScreenState extends State<UpdateRequiredScreen> {
                         color: Colors.transparent,
                         child: InkWell(
                           borderRadius: BorderRadius.circular(16),
-                          onTap: () => AppInfo.openLink(context, url),
+                          onTap: _downloading ? null : _startUpdate,
                           child: Row(
                             mainAxisAlignment: MainAxisAlignment.center,
                             children: [
-                              const Icon(Icons.system_update_rounded, color: Kv.ink),
+                              Icon(_downloading ? Icons.downloading_rounded : Icons.system_update_rounded, color: Kv.ink),
                               const SizedBox(width: 10),
-                              Text('Télécharger la mise à jour', style: Kv.g(16, FontWeight.w700, color: Kv.ink)),
+                              Text(_downloading ? 'Téléchargement…' : 'Télécharger et installer', style: Kv.g(16, FontWeight.w700, color: Kv.ink)),
                             ],
                           ),
                         ),
@@ -102,7 +130,8 @@ class _UpdateRequiredScreenState extends State<UpdateRequiredScreen> {
                         : const Icon(Icons.refresh_rounded, color: Kv.goldText),
                     label: Text('Vérifier à nouveau', style: Kv.t(14, w: FontWeight.w600, color: Kv.goldText)),
                   ),
-                  const SizedBox(height: 6),
+                  if (!maintenance) const SizedBox(height: 6),
+                  if (!maintenance)
                   Text(
                     'Après l\'installation, ouvrez simplement la nouvelle application :\nvotre code reste activé.',
                     textAlign: TextAlign.center,

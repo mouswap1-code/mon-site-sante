@@ -345,7 +345,6 @@ class _ServersScreenState extends State<ServersScreen> {
   Widget _serverCard(ClientSession session, VpnServer server) {
     final q = session.quotaState(server.id);
     final selected = widget.vpnEngine.selectedServer?.id == server.id;
-    final pc = Kv.protocolColor(server.protocol);
     final fmt = DateFormat('dd/MM/yyyy');
     final exp = q.expiresAt;
 
@@ -474,7 +473,7 @@ class _ServersScreenState extends State<ServersScreen> {
                               const SizedBox(height: 2),
                               Row(
                                 children: [
-                                  Text(server.typeLabel, style: Kv.t(12, w: FontWeight.w600, color: pc)),
+                                  const SizedBox.shrink(),
                                   if (q.isFree) ...[
                                     const SizedBox(width: 8),
                                     Container(
@@ -543,12 +542,10 @@ class _ServersScreenState extends State<ServersScreen> {
         final session = widget.vpnEngine.session;
         if (session == null) return const SizedBox.shrink();
 
+        // Type de protocole masqué : on garde la logique mais plus de filtre par type.
         final labels = <String>['Tous'];
-        for (final s in session.servers) {
-          if (!labels.contains(s.typeLabel)) labels.add(s.typeLabel);
-        }
-        if (!labels.contains(_filter)) _filter = 'Tous';
-        final shown = _filter == 'Tous' ? session.servers : session.servers.where((s) => s.typeLabel == _filter).toList();
+        _filter = 'Tous';
+        final shown = session.servers;
 
         return Scaffold(
           backgroundColor: Kv.bg,

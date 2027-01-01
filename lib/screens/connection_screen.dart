@@ -228,12 +228,6 @@ class ConnectionScreen extends StatelessWidget {
                 child: Text(server.nom, maxLines: 1, overflow: TextOverflow.ellipsis, style: Kv.t(13, w: FontWeight.w600)),
               ),
               const SizedBox(width: 10),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(color: const Color(0x24E2B04F), borderRadius: BorderRadius.circular(999)),
-                child: Text(server.typeLabel, style: Kv.t(11, w: FontWeight.w600, color: Kv.goldText)),
-              ),
-              const SizedBox(width: 10),
               const Icon(Icons.chevron_right_rounded, size: 18, color: Kv.muted),
             ],
           ),

@@ -418,7 +418,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                   Expanded(
                                     child: Text(s.nom, style: const TextStyle(fontWeight: FontWeight.w700)),
                                   ),
-                                  Text(s.typeLabel, style: const TextStyle(fontSize: 11.5, color: TchiromaColors.textSecondary)),
                                 ],
                               ),
                               const SizedBox(height: 8),
