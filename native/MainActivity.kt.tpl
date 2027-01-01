@@ -218,9 +218,58 @@ class MainActivity : FlutterActivity() {
                             result.error("URL", "Aucune application pour ouvrir ce lien.", null)
                         }
                     }
+                    "downloadAndInstall" -> {
+                        // Télécharge l'APK de mise à jour (le gestionnaire Android reprend
+                        // automatiquement sur mauvaise connexion), puis lance l'installation.
+                        val url = call.argument<String>("url") ?: ""
+                        if (url.isBlank()) {
+                            result.error("URL", "Lien de mise à jour vide.", null)
+                            return@setMethodCallHandler
+                        }
+                        try {
+                            val dm = getSystemService(DOWNLOAD_SERVICE) as android.app.DownloadManager
+                            val file = java.io.File(getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS), "KAMER-VPN-update.apk")
+                            if (file.exists()) file.delete()
+                            val req = android.app.DownloadManager.Request(android.net.Uri.parse(url))
+                                .setTitle("Mise à jour KAMER VPN")
+                                .setDescription("Téléchargement de la nouvelle version…")
+                                .setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                                .setDestinationUri(android.net.Uri.fromFile(file))
+                                .setMimeType("application/vnd.android.package-archive")
+                            val id = dm.enqueue(req)
+                            val recv = object : android.content.BroadcastReceiver() {
+                                override fun onReceive(ctx: android.content.Context, i: Intent) {
+                                    if (i.getLongExtra(android.app.DownloadManager.EXTRA_DOWNLOAD_ID, -1) != id) return
+                                    try { unregisterReceiver(this) } catch (_: Throwable) {}
+                                    installApk(file)
+                                }
+                            }
+                            val filter = android.content.IntentFilter(android.app.DownloadManager.ACTION_DOWNLOAD_COMPLETE)
+                            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                                registerReceiver(recv, filter, android.content.Context.RECEIVER_EXPORTED)
+                            } else {
+                                @Suppress("UnspecifiedRegisterReceiverFlag")
+                                registerReceiver(recv, filter)
+                            }
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("DL", e.message ?: "Téléchargement impossible.", null)
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    /** Ouvre l'installateur Android pour l'APK téléchargé (via FileProvider). */
+    private fun installApk(file: java.io.File) {
+        try {
+            val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val i = Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(i)
+        } catch (_: Throwable) {}
     }
 
     private fun launchService(cfg: String, result: MethodChannel.Result) {
