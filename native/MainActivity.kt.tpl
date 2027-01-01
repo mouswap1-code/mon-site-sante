@@ -16,6 +16,7 @@ class MainActivity : FlutterActivity() {
     private val reqVpn = 7001
     private var pendingResult: MethodChannel.Result? = null
     private var pendingCfg: String? = null
+    private var currentDownloadId: Long = -1
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -237,6 +238,7 @@ class MainActivity : FlutterActivity() {
                                 .setDestinationUri(android.net.Uri.fromFile(file))
                                 .setMimeType("application/vnd.android.package-archive")
                             val id = dm.enqueue(req)
+                            currentDownloadId = id
                             val recv = object : android.content.BroadcastReceiver() {
                                 override fun onReceive(ctx: android.content.Context, i: Intent) {
                                     if (i.getLongExtra(android.app.DownloadManager.EXTRA_DOWNLOAD_ID, -1) != id) return
@@ -254,6 +256,36 @@ class MainActivity : FlutterActivity() {
                             result.success(true)
                         } catch (e: Exception) {
                             result.error("DL", e.message ?: "Téléchargement impossible.", null)
+                        }
+                    }
+                    "downloadProgress" -> {
+                        // Progression du téléchargement en cours (pour la barre dans l'app).
+                        try {
+                            if (currentDownloadId < 0) {
+                                result.success(mapOf<String, Any?>("status" to "idle", "progress" to 0))
+                                return@setMethodCallHandler
+                            }
+                            val dm = getSystemService(DOWNLOAD_SERVICE) as android.app.DownloadManager
+                            val cur = dm.query(android.app.DownloadManager.Query().setFilterById(currentDownloadId))
+                            if (cur != null && cur.moveToFirst()) {
+                                val status = cur.getInt(cur.getColumnIndexOrThrow(android.app.DownloadManager.COLUMN_STATUS))
+                                val done = cur.getLong(cur.getColumnIndexOrThrow(android.app.DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
+                                val total = cur.getLong(cur.getColumnIndexOrThrow(android.app.DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
+                                cur.close()
+                                val pct = if (total > 0) ((done * 100) / total).toInt() else 0
+                                val s = when (status) {
+                                    android.app.DownloadManager.STATUS_SUCCESSFUL -> "done"
+                                    android.app.DownloadManager.STATUS_FAILED -> "failed"
+                                    android.app.DownloadManager.STATUS_PAUSED -> "paused"
+                                    else -> "running"
+                                }
+                                result.success(mapOf<String, Any?>("status" to s, "progress" to pct, "downloaded" to done, "total" to total))
+                            } else {
+                                cur?.close()
+                                result.success(mapOf<String, Any?>("status" to "idle", "progress" to 0))
+                            }
+                        } catch (e: Exception) {
+                            result.success(mapOf<String, Any?>("status" to "error", "progress" to 0))
                         }
                     }
                     else -> result.notImplemented()
