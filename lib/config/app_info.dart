@@ -43,4 +43,15 @@ class AppInfo {
       return false;
     }
   }
+
+  /// Progression du téléchargement en cours : { status, progress (0-100) }.
+  /// status : 'running', 'paused', 'done', 'failed', 'idle' ou 'error'.
+  static Future<Map<String, dynamic>> downloadProgress() async {
+    try {
+      final r = await _channel.invokeMapMethod<String, dynamic>('downloadProgress');
+      return r ?? {'status': 'idle', 'progress': 0};
+    } catch (_) {
+      return {'status': 'error', 'progress': 0};
+    }
+  }
 }
