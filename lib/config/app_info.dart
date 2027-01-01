@@ -8,7 +8,9 @@ class AppInfo {
   static const String developer = 'WAP';
   static const String version = '1.0.0';
 
-  static const String whatsappUrl =
+  /// Lien de la chaîne WhatsApp. Valeur par défaut ; elle est remplacée au
+  /// démarrage par celle définie dans le panel (app_config → whatsapp_url).
+  static String whatsappUrl =
       'https://whatsapp.com/channel/0029Vb9uwwJ4o7qQ86ers043';
   static const String telegramUrl = 'https://t.me/moustvpn';
 
