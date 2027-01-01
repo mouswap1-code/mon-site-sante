@@ -154,10 +154,10 @@ class ConnectionScreen extends StatelessWidget {
           ),
         ),
         Tooltip(
-          message: 'Rejoindre Telegram',
+          message: 'Rejoindre WhatsApp',
           child: KvSquareButton(
-            onTap: () => AppInfo.openLink(context, AppInfo.telegramUrl),
-            child: const KvIcon(KvGlyph.send, size: 20, color: Kv.gold),
+            onTap: () => AppInfo.openLink(context, AppInfo.whatsappUrl),
+            child: const Icon(Icons.chat_rounded, size: 20, color: Kv.gold),
           ),
         ),
       ],

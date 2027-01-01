@@ -29,7 +29,7 @@ class _UpdateRequiredScreenState extends State<UpdateRequiredScreen> {
   /// Télécharge et installe la mise à jour directement dans l'application.
   Future<void> _startUpdate() async {
     final c = widget.appCenter;
-    final url = c.updateUrl ?? AppInfo.telegramUrl;
+    final url = c.updateUrl ?? AppInfo.whatsappUrl;
     setState(() => _downloading = true);
     final ok = await AppInfo.downloadAndInstall(url);
     if (!mounted) return;

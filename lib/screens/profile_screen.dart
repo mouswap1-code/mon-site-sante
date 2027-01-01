@@ -474,13 +474,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       color: whatsappGreen,
                       hint: 'Acheter un code, assistance, nouveautés',
                     ),
-                    _action(
-                      Icons.send_rounded,
-                      'Canal Telegram',
-                      () => AppInfo.openLink(context, AppInfo.telegramUrl),
-                      color: telegramBlue,
-                      hint: 't.me/moustvpn',
-                    ),
                   ]),
 
                   _section('À propos', [
