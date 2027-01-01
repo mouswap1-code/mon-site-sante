@@ -92,7 +92,7 @@ Future<void> showSoftUpdateDialog(BuildContext context, AppCenter c) async {
         TextButton(
           onPressed: () {
             Navigator.of(ctx).pop();
-            AppInfo.openLink(context, c.updateUrl ?? AppInfo.telegramUrl);
+            AppInfo.openLink(context, c.updateUrl ?? AppInfo.whatsappUrl);
           },
           child: Text('Mettre à jour', style: Kv.t(14, w: FontWeight.w700, color: Kv.goldText)),
         ),

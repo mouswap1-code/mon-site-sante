@@ -24,13 +24,6 @@ class SocialFloatingButtons extends StatelessWidget {
           icon: const _WhatsAppGlyph(size: 26),
           onTap: () => AppInfo.openLink(context, AppInfo.whatsappUrl),
         ),
-        const SizedBox(width: 34),
-        _GoldSocialButton(
-          label: 'Telegram',
-          delay: const Duration(milliseconds: 550),
-          icon: const KvIcon(KvGlyph.send, size: 24, color: Kv.gold),
-          onTap: () => AppInfo.openLink(context, AppInfo.telegramUrl),
-        ),
       ],
     );
   }
