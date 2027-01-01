@@ -118,7 +118,7 @@ jobs:
           m = "android/app/src/main/AndroidManifest.xml"
           s = open(m).read()
           perms = '<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\n    '
-          for perm in ("FOREGROUND_SERVICE", "FOREGROUND_SERVICE_SYSTEM_EXEMPTED", "FOREGROUND_SERVICE_SPECIAL_USE", "POST_NOTIFICATIONS", "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", "QUERY_ALL_PACKAGES", "CALL_PHONE"):
+          for perm in ("FOREGROUND_SERVICE", "FOREGROUND_SERVICE_SYSTEM_EXEMPTED", "FOREGROUND_SERVICE_SPECIAL_USE", "POST_NOTIFICATIONS", "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", "QUERY_ALL_PACKAGES", "CALL_PHONE", "REQUEST_INSTALL_PACKAGES"):
               if "android.permission." + perm + '"' not in s:
                   s = s.replace("<application", '<uses-permission android:name="android.permission.' + perm + '"/>\n    <application', 1)
           if "android.permission.INTERNET" not in s:
@@ -149,6 +149,15 @@ jobs:
                      '            <meta-data android:name="flutter_deeplinking_enabled" android:value="false"/>\n        ')
               i = s.index("</activity>")
               s = s[:i] + flt + s[i:]
+          # Mise a jour in-app : FileProvider pour installer l'APK telecharge
+          prov = '<provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.fileprovider" android:exported="false" android:grantUriPermissions="true">\n            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/kamer_file_paths"/>\n        </provider>\n        '
+          if "androidx.core.content.FileProvider" not in s:
+              s = s.replace("</application>", prov + "</application>", 1)
+          open("android/app/src/main/res/xml/kamer_file_paths.xml", "w").write(
+              '<?xml version="1.0" encoding="utf-8"?>\n'
+              '<paths>\n'
+              '  <external-files-path name="apk" path="Download"/>\n'
+              '</paths>\n')
           open(m, "w").write(s)
           g = next(p for p in ("android/app/build.gradle.kts", "android/app/build.gradle") if os.path.exists(p))
           t = open(g).read()
